@@ -1,0 +1,843 @@
+//! 사이드바: 검색 · 라벨 칩 · 프로젝트 트리 · 우클릭 메뉴 · 계정별 사용량 · 아래 버튼들.
+//! 묶는 규칙·정렬·문구는 옛 앱(main.ts renderTree/renderChips)과 같게.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use gpui_kit::component::button::Button;
+use gpui_kit::component::dialog::{DialogEntrance, DialogFooter};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::{h_flex, v_flex, Icon, Sizable, StyledExt, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use ssm_core::SessionInfo;
+
+use crate::dialogs;
+use crate::shared::Shared;
+use crate::theme::Pal;
+use crate::util;
+use crate::workspace::{IconName, Workspace};
+
+struct Node {
+    key: String,
+    name: String,
+    sub: Option<String>,
+    is_group: bool,
+    label: Option<String>,
+    folder: String,
+    path: String,
+    sessions: Vec<SessionInfo>,
+}
+
+fn matches(s: &Shared, x: &SessionInfo, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let has = |t: &str| t.to_lowercase().contains(q);
+    has(&x.first_prompt) || has(&x.summary) || x.labels.iter().any(|l| has(l)) || has(&x.custom_title) || has(&x.ai_title) || has(&x.project_path) || has(&x.git_branch) || s.project_label(&x.project_folder).is_some_and(|l| has(l))
+}
+
+fn in_project(ws: &Workspace, s: &Shared, x: &SessionInfo) -> bool {
+    ws.project_filter.as_ref().is_none_or(|l| s.project_label(&x.project_folder) == Some(l))
+}
+
+fn in_tag(ws: &Workspace, x: &SessionInfo) -> bool {
+    match &ws.tag_filter {
+        None => true,
+        Some(t) if t.is_empty() => x.labels.is_empty(),
+        Some(t) => x.labels.iter().any(|l| l == t),
+    }
+}
+
+fn build_nodes(s: &Shared, list: Vec<SessionInfo>) -> Vec<Node> {
+    let mut label_folders: BTreeMap<String, usize> = BTreeMap::new();
+    for l in s.data.project_labels.values().filter(|l| !l.is_empty()) {
+        *label_folders.entry(l.clone()).or_default() += 1;
+    }
+    let mut map: BTreeMap<String, Node> = BTreeMap::new();
+    for x in list {
+        let label = s.project_label(&x.project_folder).cloned();
+        let key = label.clone().unwrap_or_else(|| format!("__unlabeled__:{}", x.project_folder));
+        let node = map.entry(key.clone()).or_insert_with(|| {
+            let count = label.as_ref().and_then(|l| label_folders.get(l)).copied().unwrap_or(0);
+            let is_group = count >= 2;
+            let (name, sub) = match &label {
+                Some(l) if is_group => (l.clone(), Some(format!("{count}개 프로젝트"))),
+                Some(l) => (l.clone(), Some(util::last_segment(&x.project_path))),
+                None => (util::last_segment(&x.project_path), None),
+            };
+            Node { key, name, sub, is_group, label: label.clone(), folder: x.project_folder.clone(), path: x.project_path.clone(), sessions: vec![] }
+        });
+        node.sessions.push(x);
+    }
+    let mut nodes: Vec<Node> = map.into_values().collect();
+    for n in &mut nodes {
+        ssm_core::sort_sessions_by_modified(&mut n.sessions);
+    }
+    nodes.sort_by(|a, b| b.label.is_some().cmp(&a.label.is_some()).then_with(|| util::ko_cmp(&a.name, &b.name)));
+    nodes
+}
+
+pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let shared = ws.shared.clone();
+    let s = shared.read(cx);
+    let pal = s.pal;
+    let q = ws.query.trim().to_lowercase();
+    // 일회성(claude -p / SDK) 세션은 설정을 켰을 때만, 대화 전 세션은 임시 행으로 같이
+    let show_oneshot = s.cfg.show_oneshot();
+    let pending = s.pending_sessions();
+    let filtered: Vec<SessionInfo> = s
+        .data
+        .sessions
+        .iter()
+        .filter(|x| show_oneshot || !x.is_oneshot)
+        .chain(pending.iter())
+        .filter(|x| matches(s, x, &q) && in_project(ws, s, x) && in_tag(ws, x))
+        .cloned()
+        .collect();
+    let total = s.data.sessions.iter().filter(|x| show_oneshot || !x.is_oneshot).count() + pending.len();
+    let shown = filtered.len();
+    let searching = !q.is_empty();
+    let nodes = build_nodes(s, filtered);
+    let load_error = s.data.load_error.clone();
+
+    // 트리
+    let mut tree = v_flex().gap_px();
+    if let Some(e) = load_error {
+        tree = tree.child(div().px_2().py_4().text_sm().text_color(pal.danger).child(format!("세션 로드 실패: {e}")));
+    } else if total == 0 {
+        tree = tree.child(note("세션이 없습니다", pal));
+    } else if nodes.is_empty() {
+        tree = tree.child(note("검색 결과 없음", pal));
+    }
+    for node in nodes {
+        let collapsed = shared.read(cx).prefs.collapsed.contains(&node.key) && !searching;
+        tree = tree.child(node_header(&node, collapsed, pal, cx));
+        if !collapsed {
+            for x in &node.sessions {
+                tree = tree.child(session_row(ws, x, node.is_group, cx));
+            }
+            tree = tree.child(div().h(px(6.0)));
+        }
+    }
+
+    let search = ws.search.clone();
+    let filters_open = ws.filters_open;
+    let (update_ver, downloading) = {
+        let u = &shared.read(cx).update;
+        (u.available.as_ref().map(|r| r.version.clone()).filter(|_| u.downloading.is_none()), u.downloading)
+    };
+    let right = shared.read(cx).prefs.sidebar_pos == crate::prefs::SidebarPos::Right;
+    v_flex()
+        .w(width)
+        .h_full()
+        .flex_none()
+        .bg(pal.panel)
+        .when(!right, |e| e.border_r_1())
+        .when(right, |e| e.border_l_1())
+        .border_color(pal.border)
+        // 위: 검색 · 필터 · 숨기기
+        .child(
+            h_flex()
+                .p_2()
+                .gap_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&search).prefix(Icon::new(IconName::Search).small().text_color(pal.dim)).cleanable(true)))
+                .child(icon_btn("filter", IconName::Funnel, "라벨 필터", if filters_open { pal.accent } else { pal.dim }, pal).on_click(cx.listener(|this, _, _, cx| {
+                    this.filters_open = !this.filters_open;
+                    cx.notify();
+                })))
+                .child(icon_btn("hide", if right { IconName::PanelRightClose } else { IconName::PanelLeftClose }, "사이드바 숨기기", pal.dim, pal).on_click(cx.listener(|this, _, _, cx| {
+                    this.shared.update(cx, |s, cx| {
+                        s.prefs.sidebar_hidden = true;
+                        cx.notify();
+                    })
+                }))),
+        )
+        .when(filters_open, |e| e.child(chips(ws, cx)))
+        .child(div().id("tree").flex_1().overflow_y_scroll().px_1p5().child(tree))
+        .child(usage_chips(&shared, cx))
+        // 아래 한 줄: 폴더 열기 · (업데이트) · 개수·버전 · 설정 · 새로고침
+        .child(
+            h_flex()
+                .px_2()
+                .py_1p5()
+                .gap_1()
+                .border_t_1()
+                .border_color(pal.border)
+                .child(Button::new("open-folder").icon(Icon::new(IconName::FolderOpen)).label("폴더 열기").small().on_click(cx.listener(|this, _, window, cx| open_folder(this, window, cx))))
+                .child(div().flex_1())
+                .when_some(update_ver, |e, v| {
+                    e.child(
+                        div()
+                            .id("update-btn")
+                            .flex_none()
+                            .px_1p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(pal.accent.opacity(0.15))
+                            .text_color(pal.accent)
+                            .hover(|st| st.bg(pal.accent.opacity(0.25)))
+                            .child(format!("v{v} 업데이트"))
+                            .tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("눌러서 설치").build(window, cx))
+                            .on_click(cx.listener(|this, _, window, cx| this.ask_update(window, cx))),
+                    )
+                })
+                .when_some(downloading, |e, p| e.child(div().flex_none().text_xs().text_color(pal.accent).child(format!("받는 중 {p}%"))))
+                .child(
+                    div()
+                        .id("counts")
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(pal.dim)
+                        .child(format!("{shown}/{total} · v{}", crate::shared::APP_VERSION))
+                        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(format!("전체 {total}개 중 {shown}개 표시 · Tabsy v{}", crate::shared::APP_VERSION)).build(window, cx)),
+                )
+                .child(icon_btn("settings", IconName::Settings, "설정 (Ctrl+,)", pal.dim, pal).on_click(cx.listener(|this, _, window, cx| crate::settings::open(this.shared.clone(), window, cx))))
+                .child(icon_btn("refresh", IconName::RefreshCw, "새로고침", pal.dim, pal).on_click(cx.listener(|this, _, _, cx| {
+                    this.shared.update(cx, |s, cx| {
+                        s.reload();
+                        s.bg.kick_usage();
+                        s.bg.kick_oauth();
+                        cx.notify();
+                    })
+                }))),
+        )
+}
+
+fn note(text: &str, pal: Pal) -> impl IntoElement {
+    div().px_2().py_4().text_sm().text_color(pal.dim).child(text.to_string())
+}
+
+pub fn icon_btn(id: &'static str, icon: IconName, tip: &'static str, color: Hsla, pal: Pal) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(color)
+        .hover(|s| s.bg(pal.raised).text_color(pal.fg))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+        .child(Icon::new(icon).small())
+}
+
+fn chip(id: SharedString, text: String, count: Option<usize>, active: bool, pal: Pal) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .gap_1()
+        .rounded_full()
+        .text_xs()
+        .cursor_pointer()
+        .bg(if active { pal.accent } else { pal.raised })
+        .text_color(if active { gpui_kit::white() } else { pal.fg })
+        .when(!active, |e| e.hover(|s| s.bg(pal.hover)))
+        .child(text)
+        .when_some(count, |e, c| e.child(div().opacity(0.7).child(c.to_string())))
+}
+
+fn chips(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let s = ws.shared.read(cx);
+    let pal = s.pal;
+    let mut groups: BTreeMap<String, usize> = BTreeMap::new();
+    for l in s.data.project_labels.values().filter(|l| !l.is_empty()) {
+        *groups.entry(l.clone()).or_default() += 1;
+    }
+    let mut groups: Vec<(String, usize)> = groups.into_iter().collect();
+    groups.sort_by(|a, b| util::ko_cmp(&a.0, &b.0));
+    let mut tags: BTreeMap<String, usize> = BTreeMap::new();
+    let mut none = 0;
+    for x in s.data.sessions.iter().filter(|x| in_project(ws, s, x)) {
+        if x.labels.is_empty() {
+            none += 1;
+        }
+        for l in &x.labels {
+            *tags.entry(l.clone()).or_default() += 1;
+        }
+    }
+    let mut tags: Vec<(String, usize)> = tags.into_iter().collect();
+    tags.sort_by(|a, b| util::ko_cmp(&a.0, &b.0));
+
+    let mut col = v_flex().px_3().pb_2().gap_1p5();
+    if groups.is_empty() && tags.is_empty() {
+        return col.child(div().text_xs().text_color(pal.dim).child("라벨이 없습니다"));
+    }
+    if !groups.is_empty() {
+        let mut row = h_flex().flex_wrap().gap_1();
+        row = row.child(chip("pf-all".into(), "전체".into(), None, ws.project_filter.is_none(), pal).on_click(cx.listener(|this, _, _, cx| {
+            this.project_filter = None;
+            cx.notify();
+        })));
+        for (l, n) in groups {
+            let active = ws.project_filter.as_ref() == Some(&l);
+            let l2 = l.clone();
+            row = row.child(chip(format!("pf-{l}").into(), l, (n >= 2).then_some(n), active, pal).on_click(cx.listener(move |this, _, _, cx| {
+                this.project_filter = if active { None } else { Some(l2.clone()) };
+                this.tag_filter = None;
+                cx.notify();
+            })));
+        }
+        col = col.child(div().text_xs().text_color(pal.dim).child("프로젝트 라벨")).child(row);
+    }
+    let mut row = h_flex().flex_wrap().gap_1();
+    row = row.child(chip("tf-all".into(), "전체".into(), None, ws.tag_filter.is_none(), pal).on_click(cx.listener(|this, _, _, cx| {
+        this.tag_filter = None;
+        cx.notify();
+    })));
+    for (t, n) in tags {
+        let active = ws.tag_filter.as_ref() == Some(&t);
+        let t2 = t.clone();
+        row = row.child(chip(format!("tf-{t}").into(), t, Some(n), active, pal).on_click(cx.listener(move |this, _, _, cx| {
+            this.tag_filter = if active { None } else { Some(t2.clone()) };
+            cx.notify();
+        })));
+    }
+    let active = ws.tag_filter.as_deref() == Some("");
+    row = row.child(chip("tf-none".into(), "라벨 없음".into(), Some(none), active, pal).on_click(cx.listener(move |this, _, _, cx| {
+        this.tag_filter = if active { None } else { Some(String::new()) };
+        cx.notify();
+    })));
+    col.child(div().text_xs().text_color(pal.dim).child("세션 태그")).child(row)
+}
+
+fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let key = node.key.clone();
+    let ws = cx.entity().downgrade();
+    let (path, folder, label, is_group) = (node.path.clone(), node.folder.clone(), node.label.clone(), node.is_group);
+    h_flex()
+        .id(SharedString::from(format!("grp-{}", node.key)))
+        .h(px(30.0))
+        .px_2()
+        .gap_1p5()
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|s| s.bg(pal.raised))
+        .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall().text_color(pal.dim))
+        .child(div().min_w_0().truncate().text_sm().font_semibold().text_color(if is_group { pal.accent } else { pal.fg }).child(node.name.clone()))
+        .when_some(node.sub.clone(), |e, s| e.child(div().min_w_0().truncate().text_xs().text_color(pal.dim).child(s)))
+        .child(div().flex_1())
+        .child(div().text_xs().text_color(pal.dim).child(node.sessions.len().to_string()))
+        .tooltip({
+            let p = node.path.clone();
+            move |window, cx| gpui_kit::component::tooltip::Tooltip::new(p.clone()).build(window, cx)
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            let k = key.clone();
+            this.shared.update(cx, |s, cx| {
+                if !s.prefs.collapsed.remove(&k) {
+                    s.prefs.collapsed.insert(k);
+                }
+                cx.notify();
+            });
+        }))
+        .context_menu(move |menu, _, _| {
+            let ws = ws.clone();
+            if is_group {
+                let label = label.clone().unwrap_or_default();
+                let (w1, w2, l1, l2) = (ws.clone(), ws.clone(), label.clone(), label.clone());
+                return menu
+                    .item(PopupMenuItem::new("그룹 라벨 편집").icon(IconName::Pencil).on_click(move |_, window, cx| edit_group_label(&w1, &l1, window, cx)))
+                    .separator()
+                    .item(PopupMenuItem::new("그룹 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_group(&w2, &l2, window, cx)));
+            }
+            let new = |label: &str, model: Option<&'static str>, new_window: bool| {
+                let (ws, path, folder) = (ws.clone(), path.clone(), folder.clone());
+                PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| {
+                    let _ = ws.update(cx, |this, cx| this.start_new(&path, &folder, model, None, new_window, window, cx));
+                })
+            };
+            let (wa, pa, fa) = (ws.clone(), path.clone(), folder.clone());
+            let (wl, pl, fl) = (ws.clone(), path.clone(), folder.clone());
+            let (wd, pd, fd) = (ws.clone(), path.clone(), folder.clone());
+            let po = path.clone();
+            menu.item(new("새 세션 시작", None, false).icon(IconName::Plus))
+                .item(new("새 창에서 새 세션", None, true))
+                .separator()
+                .item(new("Sonnet으로 새 세션", Some("sonnet"), false))
+                .item(new("Opus로 새 세션", Some("opus"), false))
+                .separator()
+                .item(PopupMenuItem::new("계정 선택해서 새 세션...").icon(IconName::User).on_click(move |_, window, cx| {
+                    let Some(this) = wa.upgrade() else { return };
+                    let accounts = this.read(cx).shared.read(cx).data.accounts.clone();
+                    let (wa, pa, fa) = (wa.clone(), pa.clone(), fa.clone());
+                    dialogs::pick_account(window, cx, accounts, move |acc, window, cx| {
+                        let _ = wa.update(cx, |this, cx| {
+                            let nw = this.new_window(cx);
+                            this.start_new(&pa, &fa, None, Some(&acc), nw, window, cx)
+                        });
+                    });
+                }))
+                .separator()
+                .item(PopupMenuItem::new("프로젝트 라벨 편집").icon(IconName::Tag).on_click(move |_, window, cx| edit_project_label(&wl, &fl, &pl, window, cx)))
+                .item(PopupMenuItem::new("폴더 열기").icon(IconName::FolderOpen).on_click(move |_, _, _| {
+                    let _ = ssm_core::open_path_in_os(std::path::Path::new(&po));
+                }))
+                .separator()
+                .item(PopupMenuItem::new("프로젝트 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_project(&wd, &fd, &pd, window, cx)))
+        })
+}
+
+fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Context<Workspace>) -> AnyElement {
+    let s = ws.shared.read(cx);
+    if x.message_count == 0 && x.first_prompt.is_empty() && s.session(&x.session_id).is_none() {
+        return pending_row(ws, x, path_hint, cx).into_any_element();
+    }
+    let pal = s.pal;
+    let fav = s.data.favorites.contains(&x.session_id);
+    let title = util::session_title(x);
+    let is_open = s.open_session_ids().contains(&x.session_id);
+    let is_active = s.active_session.as_deref() == Some(x.session_id.as_str());
+    let name_kind = if !x.custom_title.is_empty() {
+        "\n직접 붙인 이름"
+    } else if !x.ai_title.is_empty() {
+        "\n자동 제목 (Claude가 붙임)"
+    } else {
+        ""
+    };
+    let acc = s.account(&s.session_account(x)).filter(|a| !a.is_default()).cloned();
+    let sid = x.session_id.clone();
+    let folder = x.project_folder.clone();
+    let new_window = ws.new_window(cx);
+
+    // 시간은 제목 오른쪽에 흐리게 (옛 앱과 같음), 아래 줄은 폴더·계정·라벨·브랜치가 있을 때만
+    let when = util::time_ago(&x.modified);
+    let has_meta = path_hint || acc.is_some() || !x.labels.is_empty() || !x.git_branch.is_empty();
+    let mut meta = h_flex().gap_2().text_xs().text_color(pal.dim).overflow_hidden();
+    if path_hint {
+        meta = meta.child(h_flex().gap_0p5().child(Icon::new(IconName::Folder).xsmall()).child(util::last_segment(&x.project_path)));
+    }
+    if let Some(a) = &acc {
+        meta = meta.child(div().px_1p5().rounded_sm().bg(pal.accent.opacity(0.15)).text_color(pal.accent).child(crate::acct_label(a)));
+    }
+    for l in x.labels.iter().take(3) {
+        meta = meta.child(div().px_1p5().rounded_sm().bg(pal.hover).text_color(pal.fg).child(l.clone()));
+    }
+    if !x.git_branch.is_empty() {
+        meta = meta.child(h_flex().gap_0p5().child(Icon::new(IconName::GitBranch).xsmall()).child(x.git_branch.clone()));
+    }
+    let tip = match &acc {
+        Some(a) => format!("{}\n계정: {} {}{name_kind}", x.project_path, crate::acct_label(a), [a.email.as_deref(), a.subscription.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ")),
+        None => format!("{}{name_kind}", x.project_path),
+    };
+    let tip = if is_open { format!("{tip}\n터미널에서 열려 있음") } else { tip };
+    let acc_label = acc.as_ref().map(crate::acct_label).unwrap_or_else(|| "default".into());
+    let s2 = sid.clone();
+    let wsw = cx.entity().downgrade();
+    v_flex()
+        .id(SharedString::from(format!("s-{sid}")))
+        .pl(px(26.0))
+        .pr_2()
+        .py_1()
+        .gap_0p5()
+        .rounded_md()
+        .cursor_pointer()
+        .when(is_active, |e| e.bg(pal.raised))
+        .hover(|st| st.bg(pal.raised))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+        .child(
+            h_flex()
+                .gap_1()
+                .when(is_open, |e| e.child(Icon::new(IconName::SquareTerminal).xsmall().text_color(pal.accent)))
+                .when(fav, |e| e.child(Icon::new(IconName::Star).xsmall().text_color(pal.star)))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(pal.fg).child(title))
+                .child(div().flex_none().text_xs().text_color(pal.dim.opacity(0.8)).child(when)),
+        )
+        .when(has_meta, |e| e.child(meta))
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            if ev.click_count() >= 2 {
+                this.resume(&s2, None, None, new_window, window, cx);
+            }
+        }))
+        .context_menu(move |menu, window, cx| {
+            let ws = wsw.clone();
+            let modes = {
+                let (ws, sid) = (ws.clone(), sid.clone());
+                move |m: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                    let mut m = m;
+                    for (val, name, _) in crate::shared::PERMISSION_MODES.iter().skip(1) {
+                        let (ws, sid) = (ws.clone(), sid.clone());
+                        m = m.item(PopupMenuItem::new(*name).on_click(move |_, window, cx| {
+                            let _ = ws.update(cx, |this, cx| this.resume_with_mode(&sid, val, window, cx));
+                        }));
+                    }
+                    m
+                }
+            };
+            let resume = |label: String, model: Option<&'static str>, nw: bool| {
+                let (ws, sid) = (ws.clone(), sid.clone());
+                PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = ws.update(cx, |this, cx| this.resume(&sid, model, None, nw, window, cx));
+                })
+            };
+            let with = |label: &str, f: fn(&gpui_kit::WeakEntity<Workspace>, &str, &str, &mut Window, &mut App)| {
+                let (ws, sid, folder) = (ws.clone(), sid.clone(), folder.clone());
+                PopupMenuItem::new(label.to_string()).on_click(move |_, window, cx| f(&ws, &sid, &folder, window, cx))
+            };
+            menu.item(resume(format!("재개 ({acc_label})"), None, false).icon(IconName::Play))
+                .item(resume("새 창에서 재개".into(), None, true))
+                .separator()
+                .item(resume("Sonnet으로 재개".into(), Some("sonnet"), false))
+                .item(resume("Opus로 재개".into(), Some("opus"), false))
+                .submenu("권한 모드로 재개", window, cx, modes)
+                .item({
+                    let (ws, sid) = (ws.clone(), sid.clone());
+                    PopupMenuItem::new("갈래치기 (복사본으로 재개)").on_click(move |_, window, cx| {
+                        let _ = ws.update(cx, |this, cx| this.fork_session(&sid, window, cx));
+                    })
+                })
+                .separator()
+                .item(with("다른 계정으로 재개...", resume_other_account).icon(IconName::User))
+                .item(with("이 세션의 계정 고정...", pin_account))
+                .separator()
+                .item(with(if fav { "즐겨찾기 해제" } else { "즐겨찾기 추가" }, toggle_favorite).icon(IconName::Star))
+                .separator()
+                .item(with("제목 편집", edit_title).icon(IconName::Pencil))
+                .item(with("라벨 편집", edit_labels).icon(IconName::Tag))
+                .item(with("세션 ID 복사", |_, sid, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(sid.to_string()))).icon(IconName::Copy))
+                .separator()
+                .item(with("삭제", delete_session).icon(IconName::Trash))
+        })
+        .into_any_element()
+}
+
+/// 대화 전 세션 임시 행 (옛 앱 v1.2.7): 디스크엔 아무것도 안 씀
+fn pending_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let s = ws.shared.read(cx);
+    let pal = s.pal;
+    let is_active = s.active_session.as_deref() == Some(x.session_id.as_str());
+    let sid = x.session_id.clone();
+    let (s2, s3) = (sid.clone(), sid.clone());
+    let wsw = cx.entity().downgrade();
+    let when = util::time_ago(&x.modified);
+    let mut meta = h_flex().gap_2().text_xs().text_color(pal.dim);
+    if path_hint {
+        meta = meta.child(h_flex().gap_0p5().child(Icon::new(IconName::Folder).xsmall()).child(util::last_segment(&x.project_path)));
+    }
+    v_flex()
+        .id(SharedString::from(format!("p-{sid}")))
+        .pl(px(26.0))
+        .pr_2()
+        .py_1()
+        .gap_0p5()
+        .rounded_md()
+        .cursor_pointer()
+        .when(is_active, |e| e.bg(pal.raised))
+        .hover(|st| st.bg(pal.raised))
+        .child(
+            h_flex()
+                .gap_1()
+                .child(Icon::new(IconName::SquareTerminal).xsmall().text_color(pal.accent))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(pal.dim).child("새 세션 (대화 전)"))
+                .child(div().flex_none().text_xs().text_color(pal.dim.opacity(0.8)).child(when)),
+        )
+        .when(path_hint, |e| e.child(meta))
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            if ev.click_count() >= 2 {
+                let sid = s2.clone();
+                this.shared.update(cx, |s, cx| {
+                    s.push_cmd(crate::shared::WsCmd::FocusSession(sid));
+                    cx.notify();
+                });
+            }
+        }))
+        .context_menu(move |menu, _, _| {
+            let (w1, w2, w3) = (wsw.clone(), wsw.clone(), wsw.clone());
+            let (a, b, c) = (s3.clone(), s3.clone(), s3.clone());
+            menu.item(PopupMenuItem::new("탭으로 이동").icon(IconName::SquareTerminal).on_click(move |_, _, cx| {
+                with_shared(&w1, cx, |s, cx| {
+                    s.push_cmd(crate::shared::WsCmd::FocusSession(a.clone()));
+                    cx.notify();
+                });
+            }))
+            .item(PopupMenuItem::new("제목 편집").icon(IconName::Pencil).on_click(move |_, window, cx| edit_title(&w2, &b, "", window, cx)))
+            .separator()
+            .item(PopupMenuItem::new("탭 닫기").icon(IconName::X).on_click(move |_, _, cx| {
+                with_shared(&w3, cx, |s, cx| {
+                    s.push_cmd(crate::shared::WsCmd::CloseSessions(vec![c.clone()]));
+                    cx.notify();
+                });
+            }))
+        })
+}
+
+fn usage_chips(shared: &Entity<Shared>, cx: &App) -> impl IntoElement {
+    let s = shared.read(cx);
+    let pal = s.pal;
+    let mut col = v_flex().px_3().pb_1().gap_1();
+    for a in &s.usage.per_account {
+        let name = s.account(&a.account_name).map(crate::acct_label).unwrap_or_else(|| a.account_name.clone());
+        let row = h_flex().gap_2().text_xs().child(div().w(px(70.0)).truncate().text_color(pal.fg).child(name));
+        let row = match &a.usage {
+            Some(u) => row.child(mini_bar("5h", u.five_hour.utilization, pal)).child(mini_bar("주간", u.seven_day.utilization, pal)),
+            None => {
+                let full = a.error.clone().unwrap_or_default();
+                let short = if !a.logged_in { "로그인 안 됨".to_string() } else if full.is_empty() { "불러오는 중".to_string() } else { util::short_usage_error(&full) };
+                row.child(
+                    div()
+                        .id(SharedString::from(format!("uerr-{}", a.account_name)))
+                        .text_color(pal.dim)
+                        .truncate()
+                        .child(short)
+                        .when(!full.is_empty(), |e| e.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx))),
+                )
+            }
+        };
+        col = col.child(row);
+    }
+    col
+}
+
+fn mini_bar(label: &str, pct: f64, pal: Pal) -> impl IntoElement {
+    h_flex()
+        .gap_1()
+        .child(div().text_color(pal.dim).child(label.to_string()))
+        .child(div().w(px(36.0)).h(px(5.0)).rounded_full().bg(pal.hover).child(div().h_full().rounded_full().bg(pal.pct(pct)).w(relative((pct / 100.0).clamp(0.0, 1.0) as f32))))
+        .child(div().text_color(pal.fg).child(format!("{pct:.0}%")))
+}
+
+// ───────── 동작 (메뉴에서 부름) ─────────
+
+fn with_shared<R>(ws: &WeakEntity<Workspace>, cx: &mut App, f: impl FnOnce(&mut Shared, &mut Context<Shared>) -> R) -> Option<R> {
+    let ws = ws.upgrade()?;
+    let shared = ws.read(cx).shared.clone();
+    Some(shared.update(cx, f))
+}
+
+fn read_shared<R>(ws: &WeakEntity<Workspace>, cx: &App, f: impl FnOnce(&Shared) -> R) -> Option<R> {
+    let ws = ws.upgrade()?;
+    Some(f(ws.read(cx).shared.read(cx)))
+}
+
+fn resume_other_account(ws: &WeakEntity<Workspace>, sid: &str, _folder: &str, window: &mut Window, cx: &mut App) {
+    let Some(accounts) = read_shared(ws, cx, |s| s.data.accounts.clone()) else { return };
+    let (ws, sid) = (ws.clone(), sid.to_string());
+    dialogs::pick_account(window, cx, accounts, move |acc, window, cx| {
+        let _ = ws.update(cx, |this, cx| {
+            let nw = this.new_window(cx);
+            this.resume(&sid, None, Some(&acc), nw, window, cx)
+        });
+    });
+}
+
+fn pin_account(ws: &WeakEntity<Workspace>, sid: &str, _folder: &str, window: &mut Window, cx: &mut App) {
+    let Some((cur, accounts)) = read_shared(ws, cx, |s| (s.data.session_map.get(sid).and_then(|n| s.account(n)).map(crate::acct_label).unwrap_or_else(|| "없음".into()), s.data.accounts.clone())) else { return };
+    let (w1, w2, s1, s2) = (ws.clone(), ws.clone(), sid.to_string(), sid.to_string());
+    dialogs::confirm_or_cancel(
+        window,
+        cx,
+        "계정 고정",
+        &format!("이 세션을 특정 계정으로 고정합니다.\n현재 고정: {cur}\n\n계정 선택 = 고정할 계정 고르기, 취소 = 고정 해제"),
+        "계정 선택",
+        false,
+        move |window, cx| {
+            let (w1, s1) = (w1.clone(), s1.clone());
+            dialogs::pick_account(window, cx, accounts.clone(), move |acc, _, cx| {
+                with_shared(&w1, cx, |s, cx| {
+                    if let Ok(m) = s.paths.set_session_account_mapping(&s1, Some(acc)) {
+                        s.data.session_map = m;
+                    }
+                    cx.notify();
+                });
+            });
+        },
+        move |_, cx| {
+            with_shared(&w2, cx, |s, cx| {
+                if let Ok(m) = s.paths.set_session_account_mapping(&s2, None) {
+                    s.data.session_map = m;
+                }
+                cx.notify();
+            });
+        },
+    );
+}
+
+fn toggle_favorite(ws: &WeakEntity<Workspace>, sid: &str, _folder: &str, _window: &mut Window, cx: &mut App) {
+    with_shared(ws, cx, |s, cx| {
+        let fav = !s.data.favorites.contains(sid);
+        if let Ok(l) = s.paths.set_session_favorite(sid, fav) {
+            s.data.favorites = l.into_iter().collect();
+        }
+        cx.notify();
+    });
+}
+
+fn edit_title(ws: &WeakEntity<Workspace>, sid: &str, _folder: &str, window: &mut Window, cx: &mut App) {
+    let Some(cur) = read_shared(ws, cx, |s| s.session(sid).map(|x| x.custom_title.clone()).unwrap_or_default()) else { return };
+    let (ws, sid) = (ws.clone(), sid.to_string());
+    dialogs::prompt(window, cx, "제목 편집", "비우면 삭제됩니다.", &cur, move |t, _, cx| {
+        with_shared(&ws, cx, |s, cx| {
+            let _ = s.paths.set_session_title(&sid, t.trim());
+            s.reload();
+            cx.notify();
+        });
+    });
+}
+
+fn edit_labels(ws: &WeakEntity<Workspace>, sid: &str, _folder: &str, window: &mut Window, cx: &mut App) {
+    let Some(cur) = read_shared(ws, cx, |s| s.session(sid).map(|x| x.labels.join(", ")).unwrap_or_default()) else { return };
+    let (ws, sid) = (ws.clone(), sid.to_string());
+    dialogs::prompt(window, cx, "라벨 편집", "쉼표로 구분, 비우면 삭제됩니다.", &cur, move |t, _, cx| {
+        let labels: Vec<String> = t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
+        with_shared(&ws, cx, |s, cx| {
+            let _ = s.paths.set_labels(&sid, labels.clone());
+            s.reload();
+            cx.notify();
+        });
+    });
+}
+
+fn delete_session(ws: &WeakEntity<Workspace>, sid: &str, folder: &str, window: &mut Window, cx: &mut App) {
+    let Some((desc, acc)) = read_shared(ws, cx, |s| {
+        let x = s.session(sid);
+        (x.map(|x| util::take_chars(&util::session_title(x), 40)).unwrap_or_else(|| sid.to_string()), x.map(|x| x.account_name.clone()).filter(|a| !a.is_empty()))
+    }) else {
+        return;
+    };
+    let Some(shared) = ws.upgrade().map(|w| w.read(cx).shared.clone()) else { return };
+    let open = shared.read(cx).open_session_ids().contains(sid);
+    let (sid, folder) = (sid.to_string(), folder.to_string());
+    let msg = format!("\"{desc}\" 세션을 삭제할까요?{}", if open { "\n열려 있는 탭도 함께 닫힙니다." } else { "" });
+    dialogs::confirm(window, cx, "세션 삭제", &msg, "삭제", true, move |_, cx| {
+        let (sid2, folder, acc) = (sid.clone(), folder.clone(), acc.clone());
+        crate::workspace::after_closing_sessions(&shared, vec![sid.clone()], cx, move |s| {
+            let _ = s.paths.delete_session(&sid2, &folder, acc.as_deref());
+        });
+    });
+}
+
+fn edit_project_label(ws: &WeakEntity<Workspace>, folder: &str, path: &str, window: &mut Window, cx: &mut App) {
+    let Some(cur) = read_shared(ws, cx, |s| s.project_label(folder).cloned().unwrap_or_default()) else { return };
+    let (ws, folder) = (ws.clone(), folder.to_string());
+    dialogs::prompt(window, cx, "프로젝트 라벨", &format!("{path}\n비우면 삭제됩니다."), &cur, move |t, _, cx| {
+        with_shared(&ws, cx, |s, cx| {
+            let _ = s.paths.set_project_label(&folder, t.trim());
+            s.reload();
+            cx.notify();
+        });
+    });
+}
+
+fn edit_group_label(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window, cx: &mut App) {
+    let Some(folders) = read_shared(ws, cx, |s| s.folders_for_label(label)) else { return };
+    let ws = ws.clone();
+    dialogs::prompt(window, cx, "그룹 라벨", &format!("{}개 프로젝트에 같이 적용됩니다. 비우면 모두 삭제.", folders.len()), label, move |t, _, cx| {
+        with_shared(&ws, cx, |s, cx| {
+            for f in &folders {
+                let _ = s.paths.set_project_label(f, t.trim());
+            }
+            s.reload();
+            cx.notify();
+        });
+    });
+}
+
+fn delete_group(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window, cx: &mut App) {
+    let Some((folders, n)) = read_shared(ws, cx, |s| {
+        let f = s.folders_for_label(label);
+        let n = s.data.sessions.iter().filter(|x| f.contains(&x.project_folder)).count();
+        (f, n)
+    }) else {
+        return;
+    };
+    let Some(shared) = ws.upgrade().map(|w| w.read(cx).shared.clone()) else { return };
+    let ids: Vec<String> = shared.read(cx).data.sessions.iter().filter(|x| folders.contains(&x.project_folder)).map(|x| x.session_id.clone()).collect();
+    let open = shared.read(cx).open_session_ids();
+    let tail = if ids.iter().any(|i| open.contains(i)) { "\n열려 있는 탭도 함께 닫힙니다." } else { "" };
+    dialogs::confirm(window, cx, "그룹 세션 전체 삭제", &format!("\"{label}\" 그룹의 세션 {n}개를 모두 삭제할까요?\n(되돌릴 수 없습니다){tail}"), "삭제", true, move |_, cx| {
+        let folders = folders.clone();
+        crate::workspace::after_closing_sessions(&shared, ids.clone(), cx, move |s| {
+            for f in &folders {
+                let _ = s.paths.delete_project_sessions(f, None);
+            }
+        });
+    });
+}
+
+fn delete_project(ws: &WeakEntity<Workspace>, folder: &str, path: &str, window: &mut Window, cx: &mut App) {
+    let Some(n) = read_shared(ws, cx, |s| s.data.sessions.iter().filter(|x| x.project_folder == folder).count()) else { return };
+    let Some(shared) = ws.upgrade().map(|w| w.read(cx).shared.clone()) else { return };
+    let folder = folder.to_string();
+    let ids: Vec<String> = shared.read(cx).data.sessions.iter().filter(|x| x.project_folder == folder).map(|x| x.session_id.clone()).collect();
+    let open = shared.read(cx).open_session_ids();
+    let tail = if ids.iter().any(|i| open.contains(i)) { "\n열려 있는 탭도 함께 닫힙니다." } else { "" };
+    dialogs::confirm(window, cx, "프로젝트 세션 전체 삭제", &format!("{path}\n\n이 프로젝트의 세션 {n}개를 모두 삭제할까요?\n(되돌릴 수 없습니다){tail}"), "삭제", true, move |_, cx| {
+        let folder = folder.clone();
+        crate::workspace::after_closing_sessions(&shared, ids.clone(), cx, move |s| {
+            let _ = s.paths.delete_project_sessions(&folder, None);
+        });
+    });
+}
+
+/// 폴더를 골라 새 Claude 세션
+pub fn open_folder(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Claude를 열 폴더 선택".into()) });
+    let nw = ws.new_window(cx);
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let Some(dir) = paths.into_iter().next() else { return };
+        let path = dir.to_string_lossy().to_string();
+        let _ = this.update_in(cx, |this, window, cx| {
+            let (spec, _) = {
+                let s = this.shared.read(cx);
+                (s.claude_spec(None, &path, None, None), ())
+            };
+            let name = util::last_segment(&path);
+            this.open(spec, if name.is_empty() { "Claude".into() } else { name }, nw, window, cx);
+        });
+    })
+    .detach();
+}
+
+// ───────── 다른 세션 고르기 (분할용) ─────────
+
+pub fn session_picker(shared: Entity<Shared>, window: &mut Window, cx: &mut App, on_pick: impl Fn(String, &mut Window, &mut App) + 'static) {
+    let on_pick: Rc<dyn Fn(String, &mut Window, &mut App)> = Rc::new(on_pick);
+    let input = cx.new(|cx| InputState::new(window, cx).placeholder("검색"));
+    input.update(cx, |s, cx| s.focus(window, cx));
+    window
+        .subscribe(&input, cx, |_, ev: &InputEvent, window, _| {
+            if let InputEvent::Change = ev {
+                window.refresh();
+            }
+        })
+        .detach();
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let q = input.read(cx).value().to_lowercase();
+        let s = shared.read(cx);
+        let pal = s.pal;
+        let mut list = v_flex().gap_0p5();
+        for x in s.data.sessions.iter().filter(|x| matches(s, x, &q)).take(200) {
+            let sid = x.session_id.clone();
+            let on_pick = on_pick.clone();
+            list = list.child(
+                v_flex()
+                    .id(SharedString::from(format!("pick-{sid}")))
+                    .px_2()
+                    .py_1p5()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|st| st.bg(pal.raised))
+                    .child(div().text_sm().truncate().child(util::take_chars(&util::session_title(x), 70)))
+                    .child(div().text_xs().text_color(pal.dim).child(format!("{} · {}", util::last_segment(&x.project_path), util::time_ago(&x.modified))))
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        on_pick(sid.clone(), window, cx);
+                    }),
+            );
+        }
+        dialog
+            .w(px(560.0))
+            .centered()
+            .entrance(DialogEntrance::FadeSlide)
+            .title("분할할 세션 선택")
+            .child(v_flex().gap_2().child(Input::new(&input)).child(div().id("pick-list").max_h(px(420.0)).overflow_y_scroll().child(list)))
+            .footer(DialogFooter::new().child(Button::new("cancel").label("취소").on_click(|_, window, cx| window.close_dialog(cx))))
+    });
+}

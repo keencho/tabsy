@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = ["crates/ssm-core", "crates/ssm-term", "crates/ssm-gui"]
+# egui 판(ssm-app)은 참고용으로 남겨 두고 빌드에서 뺌
+exclude = ["crates/ssm-app"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+
+[workspace.dependencies]
+ssm-core = { path = "crates/ssm-core" }
+ssm-term = { path = "crates/ssm-term" }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "persistence"] }
+alacritty_terminal = "0.26"
+portable-pty = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+rayon = "1.10"
+uuid = { version = "1", features = ["v4"] }
+ureq = "3"
+
+[profile.dev]
+opt-level = 1
+# 빌드 폴더 크기 줄이기: 우리 코드는 줄 번호만, 라이브러리는 디버그 정보 없이
+debug = "line-tables-only"
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+# 버튼·메뉴 항목·스위치에 손가락 커서를 넣은 gpui-component (원본 0.11.0, Apache-2.0, vendor/gpui-component/LICENSE-APACHE)
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }

@@ -1,0 +1,76 @@
+name: release
+
+# native/Cargo.toml 의 workspace 버전과 같은 v* 태그(예: v2.0.0)를 올리면 Tabsy 설치 파일을 만들고 서명해서 배포.
+# 설치된 앱(옛 Tauri 앱 v1.x 포함)은 latest.json 으로 새 버전을 받는다. 서명 키는 옛 앱과 같은 시크릿.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Version
+        id: ver
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$v") { throw "태그($env:GITHUB_REF_NAME)와 Cargo.toml 버전(v$v)이 다릅니다" }
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked --version 0.11.8
+
+      - name: Build installer
+        run: cargo packager --release -p ssm-gui
+
+      - name: Sign installer (Tauri 와 같은 minisign 키)
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $setup = Get-ChildItem target/release -Filter "Tabsy_*_x64-setup.exe" | Select-Object -First 1
+          if (-not $setup) { throw "설치 파일 없음" }
+          npx --yes @tauri-apps/cli@2 signer sign $setup.FullName
+          if (-not (Test-Path "$($setup.FullName).sig")) { throw "서명 실패" }
+
+      - name: latest.json
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $setup = Get-ChildItem target/release -Filter "Tabsy_*_x64-setup.exe" | Select-Object -First 1
+          $sig = (Get-Content "$($setup.FullName).sig" -Raw).Trim()
+          $url = "https://github.com/${{ github.repository }}/releases/download/v$v/$($setup.Name)"
+          $json = [ordered]@{
+            version = $v
+            notes = "Tabsy v$v"
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{ "windows-x86_64" = [ordered]@{ signature = $sig; url = $url } }
+          } | ConvertTo-Json -Depth 5
+          Set-Content -Path target/release/latest.json -Value $json -Encoding utf8NoBOM
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $setup = Get-ChildItem target/release -Filter "Tabsy_*_x64-setup.exe" | Select-Object -First 1
+          gh release create "v$v" $setup.FullName "$($setup.FullName).sig" target/release/latest.json --title "Tabsy v$v" --notes "Tabsy v$v" --repo "${{ github.repository }}"

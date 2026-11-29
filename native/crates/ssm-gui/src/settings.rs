@@ -1,0 +1,896 @@
+//! 설정: 사용량 · 계정 · 테마 · 글꼴 · 외관 · 로그 · 데이터 (옛 앱 6 섹션 + 글꼴)
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable, StyledExt, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use crate::bg::Msg;
+use crate::dialogs;
+use crate::prefs::{SidebarPos, BUNDLED_FONTS};
+use crate::shared::{LaunchSpec, Shared};
+use crate::theme::{hsla, Pal};
+use crate::util;
+use crate::workspace::IconName;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Usage,
+    Accounts,
+    Theme,
+    Fonts,
+    Look,
+    Session,
+    Logs,
+    Data,
+}
+
+const SECTIONS: &[(Section, &str, IconName)] = &[
+    (Section::Usage, "사용량", IconName::ChartBar),
+    (Section::Accounts, "계정", IconName::Users),
+    (Section::Theme, "테마", IconName::Palette),
+    (Section::Fonts, "글꼴", IconName::Type),
+    (Section::Look, "외관", IconName::LayoutPanelLeft),
+    (Section::Session, "세션", IconName::SquareTerminal),
+    (Section::Logs, "로그", IconName::FileText),
+    (Section::Data, "데이터", IconName::Database),
+];
+
+impl Section {
+    pub fn from_name(s: &str) -> Self {
+        match s {
+            "accounts" => Section::Accounts,
+            "theme" => Section::Theme,
+            "fonts" => Section::Fonts,
+            "look" => Section::Look,
+            "logs" => Section::Logs,
+            "session" => Section::Session,
+            "data" => Section::Data,
+            _ => Section::Usage,
+        }
+    }
+}
+
+pub struct SettingsView {
+    shared: Entity<Shared>,
+    section: Section,
+    font_query: Entity<InputState>,
+    system_fonts: Vec<String>,
+    _subs: Vec<Subscription>,
+}
+
+/// 설정 열기
+pub fn open(shared: Entity<Shared>, window: &mut Window, cx: &mut App) {
+    open_at(shared, Section::Usage, window, cx);
+}
+
+pub fn open_at(shared: Entity<Shared>, section: Section, window: &mut Window, cx: &mut App) {
+    let view = cx.new(|cx| SettingsView::new(shared, section, window, cx));
+    window.open_dialog(cx, move |dialog, window, _| {
+        let h = (f32::from(window.bounds().size.height) - 120.0).clamp(420.0, 760.0);
+        dialog.w(px(940.0)).margin_top(px(40.0)).entrance(gpui_kit::component::dialog::DialogEntrance::FadeSlide).child(div().h(px(h)).child(view.clone()))
+    });
+}
+
+impl SettingsView {
+    fn new(shared: Entity<Shared>, section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let font_query = cx.new(|cx| InputState::new(window, cx).placeholder("PC 글꼴 찾기"));
+        let subs = vec![
+            cx.observe(&shared, |_, _, cx| cx.notify()),
+            cx.subscribe(&font_query, |_, _, _: &InputEvent, cx| cx.notify()),
+        ];
+        let mut system_fonts = cx.text_system().all_font_names();
+        system_fonts.sort_by(|a, b| util::ko_cmp(a, b));
+        system_fonts.dedup();
+        Self { shared, section, font_query, system_fonts, _subs: subs }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.shared.read(cx).pal;
+        let mut nav = v_flex().w(px(170.0)).flex_none().h_full().p_2().gap_0p5().bg(pal.bg).rounded_l_lg().child(h_flex().px_2().py_2().gap_1p5().items_baseline().child(div().text_lg().font_semibold().child("설정")).child(div().text_xs().text_color(pal.dim).child(format!("v{}", crate::shared::APP_VERSION))));
+        for (s, name, icon) in SECTIONS {
+            let active = self.section == *s;
+            let s = *s;
+            nav = nav.child(
+                h_flex()
+                    .id(*name)
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .bg(if active { pal.accent.opacity(0.18) } else { transparent_black() })
+                    .text_color(if active { pal.fg } else { pal.dim })
+                    .hover(|st| st.bg(pal.raised).text_color(pal.fg))
+                    .child(Icon::new(icon.clone()).small())
+                    .child(*name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = s;
+                        cx.notify();
+                    })),
+            );
+        }
+        // 업데이트 확인 (옛 앱 v1.2.6: 설정 제목 옆 버튼)
+        let (checking, msg, avail) = {
+            let u = &self.shared.read(cx).update;
+            (u.checking, u.message.clone(), u.available.as_ref().map(|r| r.version.clone()))
+        };
+        let sh = self.shared.clone();
+        nav = nav.child(div().flex_1()).child(
+            v_flex()
+                .px_2()
+                .pb_1()
+                .gap_1()
+                .child(Button::new("check-update").label(if checking { "확인 중…" } else { "업데이트 확인" }).small().disabled(checking).on_click(move |_, _, cx| {
+                    sh.update(cx, |s, cx| {
+                        s.update.checking = true;
+                        s.update.message = None;
+                        s.bg.check_update(crate::bg::UpdateKind::Manual);
+                        cx.notify();
+                    })
+                }))
+                .when_some(avail, |e, v| e.child(div().text_xs().text_color(pal.accent).child(format!("v{v} 설치 가능"))))
+                .when_some(msg, |e, m| e.child(div().text_xs().text_color(pal.dim).whitespace_normal().child(m))),
+        );
+        let body = match self.section {
+            Section::Usage => self.usage(cx).into_any_element(),
+            Section::Accounts => self.accounts(cx).into_any_element(),
+            Section::Theme => self.themes(cx).into_any_element(),
+            Section::Fonts => self.fonts(cx).into_any_element(),
+            Section::Look => self.look(cx).into_any_element(),
+            Section::Session => self.session(cx).into_any_element(),
+            Section::Logs => self.logs(cx).into_any_element(),
+            Section::Data => self.data(cx).into_any_element(),
+        };
+        let title = SECTIONS.iter().find(|(s, _, _)| *s == self.section).map(|(_, n, _)| *n).unwrap_or("");
+        h_flex()
+            .size_full()
+            .items_start()
+            .child(nav)
+            .child(v_flex().flex_1().h_full().min_w_0().child(div().px_5().pt_3().pb_2().text_lg().font_semibold().child(title)).child(div().id("settings-body").flex_1().overflow_y_scroll().px_5().pb_5().child(body)))
+    }
+}
+
+fn card(pal: Pal) -> Div {
+    v_flex().p_4().gap_2().rounded_lg().bg(pal.raised).border_1().border_color(pal.border)
+}
+
+fn heading(text: &str, right: Option<&str>, pal: Pal) -> impl IntoElement {
+    h_flex().child(div().flex_1().text_sm().font_semibold().child(text.to_string())).when_some(right.map(str::to_string), |e, r| e.child(div().text_xs().text_color(pal.dim).child(r)))
+}
+
+fn bar(pct: f64, pal: Pal, h: f32) -> impl IntoElement {
+    div().w_full().h(px(h)).rounded_full().bg(pal.hover).child(div().h_full().rounded_full().bg(pal.pct(pct)).w(relative((pct / 100.0).clamp(0.0, 1.0) as f32)))
+}
+
+fn big_quota(label: &str, pct: f64, reset: Option<&str>, pal: Pal) -> impl IntoElement {
+    let txt = [util::reset_countdown(reset), util::reset_clock(reset)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    v_flex()
+        .gap_1()
+        .child(h_flex().text_sm().child(div().flex_1().child(label.to_string())).child(div().font_semibold().child(format!("{pct:.0}%"))))
+        .child(bar(pct, pal, 8.0))
+        .child(div().text_xs().text_color(pal.dim).child(txt))
+}
+
+impl SettingsView {
+    // ───────── 사용량 ─────────
+    fn usage(&self, cx: &App) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let mut rate = card(pal).child(heading("Rate Limit", Some("Anthropic · /usage"), pal));
+        match &s.usage.oauth {
+            Some(o) => {
+                rate = rate.child(big_quota("세션 (5시간)", o.five_hour.utilization, o.five_hour.resets_at.as_deref(), pal)).child(big_quota("주간 (전체)", o.seven_day.utilization, o.seven_day.resets_at.as_deref(), pal));
+                if let Some(sc) = &o.seven_day_scoped {
+                    rate = rate.child(big_quota(&format!("주간 {}", sc.label.clone().unwrap_or_else(|| "모델별".into())), sc.utilization, sc.resets_at.as_deref(), pal));
+                }
+                if let Some(sn) = &o.seven_day_sonnet {
+                    rate = rate.child(big_quota("주간 Sonnet", sn.utilization, sn.resets_at.as_deref(), pal));
+                }
+            }
+            None => rate = rate.child(div().text_sm().text_color(pal.dim).child("아직 불러오지 못했습니다")),
+        }
+        if s.usage.per_account.len() > 1 {
+            for a in &s.usage.per_account {
+                let name = s.account(&a.account_name).map(crate::acct_label).unwrap_or(a.account_name.clone());
+                let txt = match &a.usage {
+                    Some(u) => format!("5h {:.0}% · 주간 {:.0}%", u.five_hour.utilization, u.seven_day.utilization),
+                    None => a.error.as_deref().map(util::short_usage_error).unwrap_or_else(|| "없음".into()),
+                };
+                rate = rate.child(h_flex().text_sm().gap_2().child(div().font_semibold().child(name)).child(div().text_color(pal.dim).child(txt)));
+            }
+        }
+        let mut col = v_flex().gap_3().child(rate);
+        let Some(r) = &s.usage.report else {
+            return col.child(div().text_sm().text_color(pal.dim).child("로컬 사용량 계산 중…"));
+        };
+        let mut cards = h_flex().gap_3();
+        for (name, t) in [("오늘", &r.today), ("이번 주", &r.week), ("전체", &r.all_time)] {
+            cards = cards.child(
+                card(pal)
+                    .flex_1()
+                    .child(div().text_xs().text_color(pal.dim).child(name))
+                    .child(div().text_2xl().font_semibold().child(util::format_tokens(t.total())))
+                    .child(div().text_xs().text_color(pal.dim).child(format!("{}개 메시지", util::with_commas(t.messages as u64)))),
+            );
+        }
+        col = col.child(cards);
+        let mut models = h_flex().gap_3();
+        for (name, by) in [("오늘 모델별", &r.by_model_today), ("이번 주 모델별", &r.by_model_week)] {
+            let mut seg: Vec<(String, u64)> = by.iter().map(|(k, v)| (k.clone(), v.total())).filter(|(_, v)| *v > 0).collect();
+            seg.sort_by(|a, b| b.1.cmp(&a.1));
+            let total: u64 = seg.iter().map(|x| x.1).sum();
+            let mut c = card(pal).flex_1().child(heading(name, None, pal));
+            if total == 0 {
+                c = c.child(div().text_sm().text_color(pal.dim).child("데이터 없음"));
+            } else {
+                let mut stack = h_flex().w_full().h(px(10.0)).rounded_full().overflow_hidden();
+                for (m, v) in &seg {
+                    stack = stack.child(div().h_full().w(relative(*v as f32 / total as f32)).bg(crate::workspace::model_color(Some(m), pal)));
+                }
+                c = c.child(stack).child(div().text_xl().font_semibold().child(format!("{} tokens", util::format_tokens(total))));
+                for (m, v) in seg {
+                    c = c.child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(div().size(px(9.0)).rounded_sm().bg(crate::workspace::model_color(Some(&m), pal)))
+                            .child(div().flex_1().child(m))
+                            .child(div().text_color(pal.dim).child(format!("{:.1}%", v as f64 * 100.0 / total as f64))),
+                    );
+                }
+            }
+            models = models.child(c);
+        }
+        col.child(models)
+    }
+
+    // ───────── 계정 ─────────
+    fn accounts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let shared = self.shared.clone();
+        let mut col = v_flex().gap_3();
+        col = col.child(
+            h_flex()
+                .gap_2()
+                .child(Button::new("add-acc").icon(Icon::new(IconName::Plus)).label("계정 추가").small().on_click({
+                    let shared = shared.clone();
+                    move |_, window, cx| {
+                        let shared = shared.clone();
+                        dialogs::prompt(window, cx, "계정 추가", "새 계정 이름 (영문·숫자 권장)", "", move |name, window, cx| {
+                            let r = shared.update(cx, |s, cx| {
+                                let r = s.paths.add_account(name.trim(), None, None);
+                                if let Ok(l) = &r {
+                                    s.data.accounts = l.clone();
+                                }
+                                cx.notify();
+                                r
+                            });
+                            match r {
+                                Ok(_) => dialogs::alert(window, cx, &format!("'{}' 계정을 추가했습니다.\n\n1. 계정 카드의 '로그인'을 누릅니다\n2. 열린 창에서 /login 으로 로그인합니다\n3. 끝나면 '상태 새로고침'을 누릅니다", name.trim())),
+                                Err(e) => dialogs::alert(window, cx, &e),
+                            }
+                        });
+                    }
+                }))
+                .child(Button::new("refresh-all").icon(Icon::new(IconName::RefreshCw)).label("전체 새로고침").small().on_click({
+                    let shared = shared.clone();
+                    move |_, _, cx| {
+                        shared.update(cx, |s, _| {
+                            let paths = s.paths.clone();
+                            s.bg.run(move || match paths.refresh_all_accounts() {
+                                Ok(l) => Msg::Accounts(l),
+                                Err(e) => Msg::Error(e),
+                            });
+                            s.bg.kick_oauth();
+                        })
+                    }
+                })),
+        );
+        for a in s.data.accounts.clone() {
+            let meta = if a.logged_in { [a.email.as_deref(), a.subscription.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ") } else { "로그인 안 됨".into() };
+            let name = a.name.clone();
+            let mut btns = h_flex().gap_1();
+            if !a.logged_in && !a.is_default() {
+                let (shared, name) = (shared.clone(), name.clone());
+                btns = btns.child(Button::new(SharedString::from(format!("login-{name}"))).primary().label("로그인").small().on_click(move |_, window, cx| {
+                    login(&shared, &name, cx);
+                    dialogs::alert(window, cx, "새 창에서 /login 으로 로그인한 뒤, '상태 새로고침'을 눌러 주세요.");
+                }));
+            }
+            {
+                let (shared, name, cur) = (shared.clone(), name.clone(), a.alias.clone().unwrap_or_default());
+                btns = btns.child(Button::new(SharedString::from(format!("alias-{name}"))).label("별명").small().on_click(move |_, window, cx| {
+                    let (shared, name) = (shared.clone(), name.clone());
+                    dialogs::prompt(window, cx, "별명", "비우면 삭제됩니다.", &cur, move |t, _, cx| {
+                        shared.update(cx, |s, cx| {
+                            let t = t.trim().to_string();
+                            if let Ok(l) = s.paths.set_account_alias(&name, if t.is_empty() { None } else { Some(t) }) {
+                                s.data.accounts = l;
+                            }
+                            cx.notify();
+                        });
+                    });
+                }));
+            }
+            {
+                let (shared, name) = (shared.clone(), name.clone());
+                btns = btns.child(Button::new(SharedString::from(format!("refresh-{name}"))).label("상태 새로고침").small().on_click(move |_, _, cx| {
+                    let name = name.clone();
+                    shared.update(cx, |s, _| {
+                        let paths = s.paths.clone();
+                        s.bg.run(move || match paths.refresh_account_info(&name) {
+                            Ok(l) => Msg::Accounts(l),
+                            Err(e) => Msg::Error(e),
+                        });
+                    });
+                }));
+            }
+            if !a.is_default() {
+                let (shared, name) = (shared.clone(), name.clone());
+                btns = btns.child(Button::new(SharedString::from(format!("del-{name}"))).danger().label("삭제").small().on_click(move |_, window, cx| {
+                    let (shared, name) = (shared.clone(), name.clone());
+                    dialogs::confirm(window, cx, "계정 삭제", &format!("'{name}' 계정을 목록에서 지울까요?\n자격증명 디렉토리는 디스크에 남습니다."), "삭제", true, move |_, cx| {
+                        shared.update(cx, |s, cx| {
+                            if let Ok(l) = s.paths.remove_account(&name) {
+                                s.data.accounts = l;
+                            }
+                            s.reload();
+                            cx.notify();
+                        });
+                    });
+                }));
+            }
+            col = col.child(
+                card(pal).child(
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(div().text_sm().font_semibold().child(crate::acct_label(&a)))
+                                        .when(a.is_default(), |e| e.child(div().text_xs().text_color(pal.accent).child("기본")))
+                                        .when(a.alias.as_deref().is_some_and(|x| !x.is_empty()), |e| e.child(div().text_xs().text_color(pal.dim).child(a.name.clone()))),
+                                )
+                                .child(div().text_xs().text_color(if a.logged_in { pal.dim } else { pal.warn }).child(meta)),
+                        )
+                        .child(btns),
+                ),
+            );
+        }
+        // 라벨 → 계정
+        let mut map: Vec<(String, String)> = s.data.label_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        map.sort_by(|a, b| util::ko_cmp(&a.0, &b.0));
+        let mut mc = card(pal).child(heading("라벨 → 계정 자동 매핑", None, pal)).child(div().text_xs().text_color(pal.dim).child("이 라벨이 붙은 세션은 지정한 계정으로 엽니다."));
+        if map.is_empty() {
+            mc = mc.child(div().text_sm().text_color(pal.dim).child("매핑이 없습니다"));
+        }
+        for (label, acc) in map {
+            let disp = s.account(&acc).map(crate::acct_label).unwrap_or(acc.clone());
+            let (shared, l2) = (shared.clone(), label.clone());
+            mc = mc.child(
+                h_flex().text_sm().gap_2().child(div().flex_1().child(format!("{label}  →  {disp} ({acc})"))).child(Button::new(SharedString::from(format!("unmap-{label}"))).label("삭제").xsmall().on_click(move |_, _, cx| {
+                    shared.update(cx, |s, cx| {
+                        if let Ok(m) = s.paths.set_label_account_mapping(&l2, None) {
+                            s.data.label_map = m;
+                        }
+                        cx.notify();
+                    });
+                })),
+            );
+        }
+        mc = mc.child(h_flex().child(Button::new("add-map").icon(Icon::new(IconName::Plus)).label("매핑 추가").small().on_click({
+            let shared = shared.clone();
+            move |_, window, cx| {
+                let shared = shared.clone();
+                dialogs::prompt(window, cx, "매핑 추가", "라벨 이름", "", move |label, window, cx| {
+                    let label = label.trim().to_string();
+                    if label.is_empty() {
+                        return;
+                    }
+                    let list: Vec<_> = shared.read(cx).data.accounts.iter().filter(|a| !a.is_default()).cloned().collect();
+                    if list.is_empty() {
+                        dialogs::alert(window, cx, "기본 계정 외에 다른 계정이 없습니다. 먼저 계정을 추가하세요.");
+                        return;
+                    }
+                    let shared = shared.clone();
+                    dialogs::pick_account(window, cx, list, move |acc, _, cx| {
+                        shared.update(cx, |s, cx| {
+                            if let Ok(m) = s.paths.set_label_account_mapping(&label, Some(acc)) {
+                                s.data.label_map = m;
+                            }
+                            cx.notify();
+                        });
+                    });
+                });
+            }
+        })));
+        col.child(mc)
+    }
+
+    // ───────── 테마 ─────────
+    fn themes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let current = s.theme.id;
+        let mut col = v_flex().gap_3();
+        for (group, ids) in ssm_term::all_groups() {
+            let mut grid = h_flex().flex_wrap().gap_2();
+            for id in *ids {
+                let Some((rank, t)) = ssm_term::all_themes().enumerate().find(|(_, t)| t.id == *id) else { continue };
+                let selected = current == t.id;
+                let tid = t.id;
+                let shared = self.shared.clone();
+                let mono = s.prefs.term_font.clone();
+                grid = grid.child(
+                    v_flex()
+                        .id(tid)
+                        .w(px(218.0))
+                        .p_3()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(hsla(t.term.bg))
+                        .border_1()
+                        .border_color(if selected { pal.accent } else { pal.border })
+                        .when(selected, |e| e.border_2())
+                        .hover(move |st| st.border_color(pal.accent.opacity(0.7)))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().text_xs().text_color(hsla(t.ui.fg_dim)).child(format!("#{}", rank + 1)))
+                                .child(div().flex_1().text_sm().font_semibold().text_color(hsla(t.term.fg)).child(t.name))
+                                .when(selected, |e| e.child(Icon::new(IconName::Check).small().text_color(pal.accent))),
+                        )
+                        .child(div().font_family(mono.clone()).text_xs().text_color(hsla(t.term.ansi[2])).child("$ claude --resume"))
+                        .child(div().font_family(mono).text_xs().text_color(hsla(t.term.fg)).child("user > hello"))
+                        .child(h_flex().gap_1p5().children([1usize, 2, 3, 4, 5, 6].map(|i| div().size(px(9.0)).rounded_full().bg(hsla(t.term.ansi[i])))))
+                        .child(div().text_xs().truncate().text_color(hsla(t.ui.fg_dim)).child(t.blurb))
+                        .on_click(move |_, _, cx| {
+                            if !selected {
+                                shared.update(cx, |s, cx| {
+                                    s.set_theme(tid, cx);
+                                    cx.notify();
+                                });
+                                cx.refresh_windows();
+                            }
+                        }),
+                );
+            }
+            col = col.child(div().text_xs().text_color(pal.dim).child(*group)).child(grid);
+        }
+        col
+    }
+
+    // ───────── 글꼴 ─────────
+    fn fonts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let p = s.prefs.clone();
+        let q = self.font_query.read(cx).value().to_lowercase();
+        let preview = card(pal)
+            .child(div().text_xs().text_color(pal.dim).child("미리보기"))
+            .child(div().font_family(p.ui_font.clone()).text_size(px(p.ui_size + 2.0)).child("가나다라 Session Manager 0123"))
+            .child(
+                v_flex()
+                    .p_3()
+                    .rounded_md()
+                    .bg(pal.term_bg)
+                    .font_family(p.term_font.clone())
+                    .text_size(px(p.term_size + 1.0))
+                    .child(div().text_color(hsla(s.theme.term.fg)).child("가나다 ABC 0Oo1lI {}[] =>"))
+                    .child(div().text_color(hsla(s.theme.term.ansi[2])).child("$ claude --resume  ✻ Thinking…")),
+            );
+        let slot = |title: &str, hint: &str, current: &str, which: u8, mono_only: bool, korean_only: bool, cx: &mut Context<Self>| {
+            let mut list = v_flex().gap_px();
+            let mut add = |name: &str, tag: &str, list: v_flex_t::VFlex, _cx: &mut Context<Self>| -> v_flex_t::VFlex {
+                let active = name == current;
+                let n2 = name.to_string();
+                let shared = self.shared.clone();
+                list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("f{which}-{name}")))
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .bg(if active { pal.accent.opacity(0.18) } else { transparent_black() })
+                        .hover(|st| st.bg(pal.hover))
+                        .child(div().flex_1().font_family(n2.clone()).child(n2.clone()))
+                        .child(div().text_xs().text_color(pal.dim).child(tag.to_string()))
+                        .on_click(move |_, _, cx| {
+                            shared.update(cx, |s, cx| {
+                                match which {
+                                    0 => s.prefs.ui_font = n2.clone(),
+                                    1 => s.prefs.term_font = n2.clone(),
+                                    _ => s.prefs.ko_font = n2.clone(),
+                                }
+                                crate::theme::apply(s.theme, &s.prefs.ui_font, &s.prefs.term_font, s.prefs.ui_size, cx);
+                                cx.notify();
+                            });
+                            cx.refresh_windows();
+                        }),
+                )
+            };
+            let _ = &mut add;
+            for (name, mono, ko) in BUNDLED_FONTS {
+                if (mono_only && !mono) || (korean_only && !ko) || (!q.is_empty() && !name.to_lowercase().contains(&q)) {
+                    continue;
+                }
+                list = add(name, "앱에 포함", list, cx);
+            }
+            let mut shown = 0;
+            for name in &self.system_fonts {
+                if BUNDLED_FONTS.iter().any(|(b, _, _)| b == name) || (!q.is_empty() && !name.to_lowercase().contains(&q)) {
+                    continue;
+                }
+                if shown >= 60 {
+                    break;
+                }
+                shown += 1;
+                list = add(name, "설치됨", list, cx);
+            }
+            card(pal)
+                .flex_1()
+                .min_w_0()
+                .child(h_flex().gap_2().child(div().text_sm().font_semibold().child(title.to_string())).child(div().text_xs().text_color(pal.dim).child(hint.to_string())))
+                .child(div().text_xs().text_color(pal.accent).child(format!("지금: {current}")))
+                .child(div().id(SharedString::from(format!("fl{which}"))).h(px(220.0)).overflow_y_scroll().child(list))
+        };
+        let ui = slot("화면 글꼴", "사이드바 · 설정", &p.ui_font, 0, false, false, cx);
+        let term = slot("터미널 글꼴", "고정폭 권장", &p.term_font, 1, false, false, cx);
+        let ko = slot("터미널 한글 글꼴", "한글이 2칸에 맞는 고정폭 권장", &p.ko_font, 2, false, false, cx);
+        let shared = self.shared.clone();
+        let stepper = |label: &str, val: String, which: u8| {
+            let (s1, s2) = (shared.clone(), shared.clone());
+            h_flex()
+                .gap_2()
+                .text_sm()
+                .child(div().w(px(120.0)).child(label.to_string()))
+                .child(Button::new(SharedString::from(format!("dec{which}"))).icon(Icon::new(IconName::Minus)).xsmall().on_click(move |_, _, cx| step(&s1, which, -1.0, cx)))
+                .child(div().w(px(60.0)).text_center().child(val))
+                .child(Button::new(SharedString::from(format!("inc{which}"))).icon(Icon::new(IconName::Plus)).xsmall().on_click(move |_, _, cx| step(&s2, which, 1.0, cx)))
+        };
+        v_flex()
+            .gap_3()
+            .child(preview)
+            .child(div().w(px(260.0)).child(Input::new(&self.font_query).prefix(Icon::new(IconName::Search).small()).cleanable(true)))
+            .child(h_flex().gap_3().items_start().child(ui).child(term).child(ko))
+            .child(
+                card(pal)
+                    .child(stepper("화면 글자 크기", format!("{:.1}pt", p.ui_size), 0))
+                    .child(stepper("터미널 글자 크기", format!("{:.0}pt", p.term_size), 1))
+                    .child(stepper("터미널 줄 간격", format!("{:.2}", p.line_height), 2))
+                    .child(h_flex().child(Button::new("font-reset").label("기본값으로").small().on_click(move |_, window, cx| {
+                        let shared = shared.clone();
+                        dialogs::confirm(window, cx, "글꼴 기본값", "글꼴과 글자 크기·줄 간격을 기본값으로 되돌릴까요?", "되돌리기", false, move |_, cx| {
+                        shared.update(cx, |s, cx| {
+                            let d = crate::prefs::Prefs::default();
+                            s.prefs.ui_font = d.ui_font;
+                            s.prefs.term_font = d.term_font;
+                            s.prefs.ko_font = d.ko_font;
+                            s.prefs.ui_size = d.ui_size;
+                            s.prefs.term_size = d.term_size;
+                            s.size_rev += 1;
+                            s.prefs.line_height = d.line_height;
+                            crate::theme::apply(s.theme, &s.prefs.ui_font, &s.prefs.term_font, s.prefs.ui_size, cx);
+                            cx.notify();
+                        });
+                        cx.refresh_windows();
+                        });
+                    }))),
+            )
+    }
+
+    // ───────── 외관 ─────────
+    fn look(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let p = s.prefs.clone();
+        let shared = self.shared.clone();
+        let pos_btn = |label: &'static str, pos: SidebarPos| {
+            let shared = shared.clone();
+            let b = Button::new(label).label(label).small().on_click(move |_, _, cx| {
+                shared.update(cx, |s, cx| {
+                    s.prefs.sidebar_pos = pos;
+                    cx.notify();
+                })
+            });
+            if p.sidebar_pos == pos {
+                b.primary()
+            } else {
+                b
+            }
+        };
+        let sw = |id: &'static str, label: &'static str, on: bool, f: fn(&mut crate::prefs::Prefs, bool)| {
+            let shared = shared.clone();
+            Switch::new(id).checked(on).label(label).on_click(move |v: &bool, _, cx| {
+                let v = *v;
+                shared.update(cx, |s, cx| {
+                    f(&mut s.prefs, v);
+                    cx.notify();
+                })
+            })
+        };
+        let keys = [
+            ("Ctrl+Tab / Ctrl+Shift+Tab", "다음 / 이전 탭"),
+            ("Ctrl+Shift+T", "닫은 탭 다시 열기"),
+            ("Ctrl+Shift+5", "같은 세션으로 분할"),
+            ("Ctrl+Shift+Alt+5", "다른 세션으로 분할"),
+            ("Ctrl+Shift+W", "pane 닫기"),
+            ("Ctrl+Shift+Enter", "전체화면(줌)"),
+            ("Alt+← / →", "pane 이동"),
+            ("Alt+Shift+← / →", "구분선 옮기기"),
+            ("Ctrl+Alt+B", "브로드캐스트"),
+            ("Ctrl+Shift+B", "상태 바"),
+            ("Ctrl+,", "설정"),
+            ("Ctrl+Shift+P", "커맨드 팔레트 (세션 찾기·명령)"),
+            ("Ctrl+F", "터미널 검색"),
+            ("Ctrl+휠 · Ctrl+= / - / 0", "글자 크기"),
+            ("Ctrl+C / Ctrl+Shift+C", "복사 (선택 있을 때)"),
+            ("Ctrl+V / Ctrl+Shift+V", "붙여넣기"),
+            ("Shift+Enter / Ctrl+Enter", "줄바꿈"),
+            ("Shift+PgUp / PgDn", "스크롤"),
+        ];
+        let mut kc = card(pal).child(heading("단축키", None, pal));
+        for (k, d) in keys {
+            kc = kc.child(h_flex().text_sm().child(div().w(px(240.0)).font_family(p.term_font.clone()).text_xs().child(k)).child(div().text_color(pal.dim).child(d)));
+        }
+        let cur_mode = s.permission_mode();
+        let mut mode_row = h_flex().gap_1p5().flex_wrap();
+        let mut mode_desc = String::new();
+        for (val, name, desc) in crate::shared::PERMISSION_MODES {
+            let shared = shared.clone();
+            let on = cur_mode == *val;
+            if on {
+                mode_desc = desc.to_string();
+            }
+            let b = Button::new(SharedString::from(format!("pm-{val}"))).label(*name).small().on_click(move |_, _, cx| {
+                shared.update(cx, |s, cx| {
+                    s.set_permission_mode(val);
+                    cx.notify();
+                })
+            });
+            mode_row = mode_row.child(if on { b.primary() } else { b });
+        }
+        let launch = card(pal)
+            .child(heading("Claude 실행", None, pal))
+            .child(div().text_sm().child("권한 모드"))
+            .child(mode_row)
+            .child(div().text_xs().text_color(pal.dim).child(format!("{mode_desc} · 새로 여는 세션부터 적용. 세션 우클릭 → '권한 모드로 재개'로 하나만 다르게 열 수도 있습니다.")))
+            .child(sw("newwin", "세션을 기본적으로 새 창에서 열기", p.open_new_window, |p, v| p.open_new_window = v));
+        v_flex()
+            .gap_3()
+            .child(launch)
+            .child(card(pal).child(heading("사이드바 위치", None, pal)).child(h_flex().gap_2().child(pos_btn("왼쪽", SidebarPos::Left)).child(pos_btn("오른쪽", SidebarPos::Right))))
+            .child(
+                card(pal)
+                    .child(sw("sb", "터미널 상태 바 (Ctrl+Shift+B)", p.statusbar_visible, |p, v| p.statusbar_visible = v))
+                    .child(sw("blink", "커서 깜빡임", p.cursor_blink, |p, v| p.cursor_blink = v))
+                    .child(sw("osc", "프로그램이 정한 제목을 탭 제목으로 쓰기", p.osc_titles, |p, v| p.osc_titles = v)),
+            )
+            .child(kc)
+    }
+
+    // ───────── 세션 ─────────
+    fn session(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let (restore, oneshot) = (s.cfg.restore_sessions(), s.cfg.show_oneshot());
+        let (s1, s2) = (self.shared.clone(), self.shared.clone());
+        v_flex()
+            .gap_3()
+            .child(
+                card(pal)
+                    .child(Switch::new("restore").checked(restore).label("시작할 때 마지막에 열려 있던 세션 다시 열기").on_click(move |v: &bool, _, cx| {
+                        let v = *v;
+                        s1.update(cx, |s, cx| {
+                            let _ = s.paths.set_restore_sessions(v);
+                            s.cfg = s.paths.load_config();
+                            cx.notify();
+                        })
+                    }))
+                    .child(div().text_xs().text_color(pal.dim).whitespace_normal().child("앱 종료, 비정상 종료, Windows 업데이트 재부팅 후에도 복원됩니다. 직접 닫은 탭과 따로 띄운 창에서 닫은 세션은 제외됩니다. 메시지를 한 번도 보내지 않은 새 세션은 복원되지 않습니다.")),
+            )
+            .child(
+                card(pal)
+                    .child(Switch::new("oneshot").checked(oneshot).label("일회성 세션 표시 (claude -p / SDK)").on_click(move |v: &bool, _, cx| {
+                        let v = *v;
+                        s2.update(cx, |s, cx| {
+                            let _ = s.paths.set_show_oneshot(v);
+                            s.cfg = s.paths.load_config();
+                            cx.notify();
+                        })
+                    }))
+                    .child(div().text_xs().text_color(pal.dim).child("claude -p 나 SDK 로 스크립트가 만든 세션입니다. 보통은 숨겨 둡니다.")),
+            )
+    }
+
+    // ───────── 로그 ─────────
+    fn logs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let dir = s.paths.resolve_log_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        let verbose = s.cfg.verbose();
+        let shared = self.shared.clone();
+        let (s1, s2, s3, s4) = (shared.clone(), shared.clone(), shared.clone(), shared.clone());
+        let d1 = dir.clone();
+        v_flex()
+            .gap_3()
+            .child(
+                card(pal)
+                    .child(heading("로그 폴더", None, pal))
+                    .child(div().text_xs().font_family(s.prefs.term_font.clone()).child(dir.clone()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("log-open").label("폴더 열기").small().on_click(move |_, _, _| {
+                                let _ = std::fs::create_dir_all(&d1);
+                                let _ = ssm_core::open_path_in_os(std::path::Path::new(&d1));
+                            }))
+                            .child(Button::new("log-change").label("경로 변경").small().on_click(move |_, _, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("로그 폴더 선택".into()) });
+                                let s1 = s1.clone();
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(p))) = rx.await {
+                                        if let Some(d) = p.into_iter().next() {
+                                            let _ = s1.update(cx, |s, cx| {
+                                                let _ = s.paths.set_log_dir(Some(d.to_string_lossy().to_string()));
+                                                s.cfg = s.paths.load_config();
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                })
+                                .detach();
+                            }))
+                            .child(Button::new("log-default").label("기본값").small().on_click(move |_, _, cx| {
+                                s2.update(cx, |s, cx| {
+                                    let _ = s.paths.set_log_dir(None);
+                                    s.cfg = s.paths.load_config();
+                                    cx.notify();
+                                })
+                            }))
+                            .child(Button::new("log-clear").danger().label("전체 삭제").small().on_click(move |_, window, cx| {
+                                let s3 = s3.clone();
+                                dialogs::confirm(window, cx, "로그 전체 삭제", "로그 파일(*.log)을 모두 삭제할까요?", "삭제", true, move |window, cx| {
+                                    let r = s3.read(cx).paths.clear_logs();
+                                    match r {
+                                        Ok(n) => dialogs::alert(window, cx, &format!("{n}개 로그 파일을 삭제했습니다.")),
+                                        Err(e) => dialogs::alert(window, cx, &e),
+                                    }
+                                });
+                            })),
+                    ),
+            )
+            .child(
+                card(pal)
+                    .child(Switch::new("verbose").checked(verbose).label("Verbose: 터미널 출력을 로그 파일로 남기기").on_click(move |v: &bool, _, cx| {
+                        let v = *v;
+                        s4.update(cx, |s, cx| {
+                            let _ = s.paths.set_claude_verbose(v);
+                            s.cfg = s.paths.load_config();
+                            cx.notify();
+                        })
+                    }))
+                    .child(div().text_xs().text_color(pal.dim).child("새로 여는 탭부터 적용됩니다.")),
+            )
+    }
+
+    // ───────── 데이터 ─────────
+    fn data(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let claude_dir = s.paths.claude_dir();
+        let shared = self.shared.clone();
+        let (s1, s2) = (shared.clone(), shared.clone());
+        let cd = claude_dir.clone();
+        v_flex()
+            .gap_3()
+            .child(
+                card(pal)
+                    .child(heading("Claude 디렉토리", None, pal))
+                    .child(div().text_xs().font_family(s.prefs.term_font.clone()).child(claude_dir.to_string_lossy().to_string()))
+                    .child(h_flex().child(Button::new("cd-open").label("폴더 열기").small().on_click(move |_, _, _| {
+                        let _ = ssm_core::open_path_in_os(&cd);
+                    }))),
+            )
+            .child(
+                card(pal)
+                    .child(heading("메타데이터", None, pal))
+                    .child(div().text_xs().text_color(pal.dim).child("세션 라벨 · 프로젝트 라벨 · 세션 제목을 파일 하나로 내보내거나 불러옵니다."))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("export").label("내보내기").small().on_click(move |_, window, cx| {
+                                let home = dirs_home();
+                                let rx = cx.prompt_for_new_path(&home, Some("claude-session-metadata.json"));
+                                let s1 = s1.clone();
+                                let handle = window.window_handle();
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(p))) = rx.await {
+                                        let r = s1.read_with(cx, |s, _| s.paths.export_metadata_to(&p));
+                                        let msg = match r {
+                                            Ok(()) => format!("내보냈습니다.\n{}", p.display()),
+                                            Err(e) => e,
+                                        };
+                                        let _ = handle.update(cx, |_, window, cx| dialogs::alert(window, cx, &msg));
+                                    }
+                                })
+                                .detach();
+                            }))
+                            .child(Button::new("import").label("가져오기").small().on_click(move |_, window, cx| {
+                                let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("메타데이터 파일 선택".into()) });
+                                let s2 = s2.clone();
+                                let handle = window.window_handle();
+                                cx.spawn(async move |cx| {
+                                    let Ok(Ok(Some(p))) = rx.await else { return };
+                                    let Some(p) = p.into_iter().next() else { return };
+                                    let _ = handle.update(cx, move |_, window, cx| {
+                                        let s2 = s2.clone();
+                                        dialogs::confirm(window, cx, "메타데이터 가져오기", "지금 라벨·제목을 파일 내용으로 덮어씁니다. 계속할까요?", "덮어쓰기", true, move |window, cx| {
+                                            let r = s2.update(cx, |s, cx| {
+                                                let r = s.paths.import_metadata_from(&p);
+                                                s.reload();
+                                                cx.notify();
+                                                r
+                                            });
+                                            match r {
+                                                Ok(()) => dialogs::alert(window, cx, "가져왔습니다."),
+                                                Err(e) => dialogs::alert(window, cx, &e),
+                                            }
+                                        });
+                                    });
+                                })
+                                .detach();
+                            })),
+                    ),
+            )
+    }
+}
+
+mod v_flex_t {
+    pub type VFlex = gpui_kit::Div;
+}
+
+fn step(shared: &Entity<Shared>, which: u8, d: f32, cx: &mut App) {
+    shared.update(cx, |s, cx| {
+        match which {
+            0 => s.prefs.ui_size = (s.prefs.ui_size + d * 0.5).clamp(11.0, 18.0),
+            1 => {
+                s.prefs.term_size = (s.prefs.term_size + d).clamp(8.0, 28.0);
+                s.size_rev += 1;
+            }
+            _ => s.prefs.line_height = ((s.prefs.line_height + d * 0.02) * 100.0).round() / 100.0,
+        }
+        s.prefs.line_height = s.prefs.line_height.clamp(1.0, 1.6);
+        crate::theme::apply(s.theme, &s.prefs.ui_font, &s.prefs.term_font, s.prefs.ui_size, cx);
+        cx.notify();
+    });
+    cx.refresh_windows();
+}
+
+fn dirs_home() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+/// 계정 로그인 창 (새 창에 `claude`, 사용자가 /login)
+fn login(shared: &Entity<Shared>, account: &str, cx: &mut App) {
+    let s = shared.read(cx);
+    let Some(acc) = s.account(account).cloned() else { return };
+    let cmd = s.paths.build_claude_command(&s.exe, None, None, false, &acc);
+    let spec = LaunchSpec { program: cmd.program, args: cmd.args, cwd: None, env: cmd.env, env_remove: cmd.env_remove, account: Some(acc.name.clone()), session_id: None };
+    crate::workspace::open_in_new_window(shared.clone(), spec, format!("로그인: {}", acc.name), cx);
+}
