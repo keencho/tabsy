@@ -231,6 +231,23 @@ impl Terminal {
         self.pty.term.lock().scroll_display(Scroll::Delta(lines));
     }
 
+    /// (지금 위로 올린 줄 수, 스크롤백 전체 줄 수). 전체 화면 앱(alt screen)은 스크롤백이 0
+    pub fn scroll_info(&self) -> (usize, usize) {
+        let t = self.pty.term.lock();
+        (t.grid().display_offset(), t.grid().history_size())
+    }
+
+    /// 위로 off 줄 올린 위치로
+    pub fn scroll_to_offset(&self, off: usize) {
+        let mut t = self.pty.term.lock();
+        let cur = t.grid().display_offset() as i32;
+        let max = t.grid().history_size() as i32;
+        let want = (off as i32).clamp(0, max);
+        if want != cur {
+            t.scroll_display(Scroll::Delta(want - cur));
+        }
+    }
+
     pub fn scroll_page(&self, up: bool) {
         let mut t = self.pty.term.lock();
         let n = t.screen_lines() as i32;

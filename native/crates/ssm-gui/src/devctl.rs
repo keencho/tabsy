@@ -193,6 +193,25 @@ pub fn run(ws: &WeakEntity<Workspace>, line: &str, window: &mut Window, cx: &mut
                 cx.notify();
             });
         }
+        // 뱃지 그림 저장: badge-png <수> <dpi> <경로>
+        "badge-png" => {
+            #[cfg(feature = "devshot")]
+            {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let (n, dpi, path) = (parts.first().and_then(|v| v.parse().ok()).unwrap_or(1), parts.get(1).and_then(|v| v.parse().ok()).unwrap_or(96), parts.get(2).copied().unwrap_or("badge.png"));
+                let (s, px) = crate::badge_pixels(n, dpi);
+                let mut img = image::RgbaImage::new(s as u32, s as u32);
+                for (i, p) in px.iter().enumerate() {
+                    let a = p[3] as f32 / 255.0;
+                    let un = |c: u8| if a > 0.0 { (c as f32 / a).min(255.0) as u8 } else { 0 };
+                    img.put_pixel((i % s) as u32, (i / s) as u32, image::Rgba([un(p[2]), un(p[1]), un(p[0]), p[3]]));
+                }
+                return match img.save(path) {
+                    Ok(()) => format!("saved {s}px"),
+                    Err(e) => e.to_string(),
+                };
+            }
+        }
         "hooks" => {
             let Some(w) = ws.upgrade() else { return "없음".into() };
             let s = w.read(cx).shared.read(cx);

@@ -40,6 +40,8 @@ struct Metrics {
     cw: Pixels,
     ch: Pixels,
     origin: Point<Pixels>,
+    /// 터미널 영역 전체 (스크롤바 자리 계산)
+    bounds: Bounds<Pixels>,
     /// 넓은 글자(한글 등)를 2칸에 꽉 차게 키우는 배율
     wide_scale: f32,
 }
@@ -58,6 +60,8 @@ pub enum TermEvent {
     Copied(String),
     /// 사용자가 키를 누름 (권한 요청에 답했는지 볼 때)
     Typed,
+    /// 스크롤바를 잡음(true) / 놓음(false)
+    ScrollbarDrag(bool),
 }
 
 impl EventEmitter<TermEvent> for TerminalView {}
@@ -81,7 +85,14 @@ pub struct TerminalView {
     _resize_task: Option<Task<()>>,
     _pump: Task<()>,
     find: Option<FindBar>,
+    /// 스크롤바를 잡고 끄는 중이면 잡은 곳(막대 위에서부터 거리)
+    sb_drag: Option<Pixels>,
+    /// 스크롤바 위에 마우스가 있음
+    sb_hover: bool,
 }
+
+/// 스크롤바 폭 (오른쪽 여백 안에 그림)
+const SB_W: f32 = 8.0;
 
 const PAD: f32 = 8.0;
 
@@ -125,6 +136,8 @@ impl TerminalView {
             route_input: false,
             sized: false,
             find: None,
+            sb_drag: None,
+            sb_hover: false,
             pending_resize: None,
             _resize_task: None,
             _pump: pump,
@@ -340,9 +353,51 @@ impl TerminalView {
         // 그 밖의 글자는 IME/텍스트 입력(replace_text_in_range)으로 들어옴
     }
 
+    /// 스크롤바 (막대 자리, 손잡이, 스크롤백 줄 수). 스크롤백이 없으면 None
+    fn scrollbar(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>, usize)> {
+        let (off, hist) = self.term.scroll_info();
+        if hist == 0 {
+            return None;
+        }
+        let b = self.metrics.bounds;
+        let (_, rows) = self.term.grid_size();
+        // 터미널 오른쪽 끝에 붙임 (사이드바 손잡이는 사이드바 쪽에 있어 안 겹침)
+        let track = Bounds::new(point(b.right() - px(SB_W + 1.0), b.top() + px(2.0)), size(px(SB_W), b.size.height - px(4.0)));
+        let total = (hist + rows) as f32;
+        let th = (track.size.height * (rows as f32 / total)).max(px(28.0)).min(track.size.height);
+        let room = track.size.height - th;
+        // 맨 아래(off=0) = 손잡이 맨 아래
+        let top = track.top() + room * (1.0 - off as f32 / hist as f32);
+        Some((track, Bounds::new(point(track.left(), top), size(px(SB_W), th)), hist))
+    }
+
+    /// 손잡이 위쪽이 y 에 오게 스크롤
+    fn scroll_thumb_to(&mut self, thumb_top: Pixels) {
+        let Some((track, thumb, hist)) = self.scrollbar() else { return };
+        let room = track.size.height - thumb.size.height;
+        if room <= px(0.0) {
+            return;
+        }
+        let frac = ((thumb_top - track.top()) / room).clamp(0.0, 1.0);
+        self.term.scroll_to_offset(((1.0 - frac) * hist as f32).round() as usize);
+    }
+
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         cx.emit(TermEvent::Focused);
+        // 스크롤바: 손잡이를 잡거나, 막대를 누르면 그 자리로
+        if let Some((track, thumb, _)) = self.scrollbar() {
+            if ev.position.x >= track.left() - px(4.0) {
+                let grab = if thumb.contains(&ev.position) { ev.position.y - thumb.top() } else { thumb.size.height / 2.0 };
+                self.sb_drag = Some(grab);
+                cx.emit(TermEvent::ScrollbarDrag(true));
+                if !thumb.contains(&ev.position) {
+                    self.scroll_thumb_to(ev.position.y - grab);
+                }
+                cx.notify();
+                return;
+            }
+        }
         let _modes = self.term.modes();
         let (col, row, right) = self.cell_at(ev.position);
         // 마우스 이벤트는 전체 화면 앱(alt screen)에만 넘김. 평소엔 드래그 = 글자 선택 (Shift 로 항상 선택)
@@ -362,6 +417,20 @@ impl TerminalView {
     }
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(grab) = self.sb_drag {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                self.scroll_thumb_to(ev.position.y - grab);
+                cx.notify();
+                return;
+            }
+            self.sb_drag = None;
+            cx.emit(TermEvent::ScrollbarDrag(false));
+        }
+        let over = self.scrollbar().is_some_and(|(t, _, _)| ev.position.x >= t.left() - px(4.0));
+        if over != self.sb_hover {
+            self.sb_hover = over;
+            cx.notify();
+        }
         let (col, row, right) = self.cell_at(ev.position);
         if let Some(start) = self.selecting {
             if ev.pressed_button == Some(MouseButton::Left) {
@@ -393,6 +462,11 @@ impl TerminalView {
     }
 
     fn mouse_up(&mut self, _ev: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.sb_drag.take().is_some() {
+            cx.emit(TermEvent::ScrollbarDrag(false));
+            cx.notify();
+            return;
+        }
         // 끌어서 고르면 바로 복사 (선택 표시는 남김)
         if self.selecting.is_some() && self.moved {
             if let Some(t) = self.term.selection_text().filter(|t| !t.is_empty()) {
@@ -461,7 +535,7 @@ impl TerminalView {
         let probe = TextRun { len: "가".len(), font: self.font(false), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
         let gw = ts.shape_line("가".into(), size, &[probe], None).width;
         let wide_scale = if gw > px(0.0) { ((cw * 2.0) / gw * 0.96).clamp(1.0, 1.25) } else { 1.0 };
-        self.metrics = Metrics { cw, ch, origin, wide_scale };
+        self.metrics = Metrics { cw, ch, origin, bounds, wide_scale };
         let cols = ((bounds.size.width - px(PAD * 2.0)) / cw).floor().max(10.0) as usize;
         let rows = ((bounds.size.height - px(PAD * 2.0)) / ch).floor().max(2.0) as usize;
         let scale = window.scale_factor();
@@ -479,7 +553,16 @@ impl TerminalView {
         if self.pending_resize != Some(want) {
             self.pending_resize = Some(want);
             self._resize_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_millis(130)).await;
+                // 크기가 바뀌는 동안은 기다렸다가 멈춘 뒤 한 번만 (여러 번 바꾸면 Claude Code 가 화면을 거듭 다시 그려 글자가 겹침)
+                // - 창 가장자리 끌기: 크기가 바뀔 때마다 이 작업이 새로 시작되므로 0.3초 멈춰야 반영
+                // - 사이드바 손잡이·분할 구분선 끌기: 끄는 동안은 계속 기다리고 놓은 뒤 반영
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    let dragging = cx.update(|cx| cx.has_active_drag());
+                    if !dragging {
+                        break;
+                    }
+                }
                 let _ = this.update(cx, |this, cx| {
                     if let Some(w) = this.pending_resize.take() {
                         this.term.resize(w.0, w.1, w.2, w.3);
@@ -494,7 +577,7 @@ impl TerminalView {
         let th = self.look.theme;
         window.paint_quad(fill(bounds, hsla(th.bg)));
         let snap = self.term.snapshot_with(&th, self.look.min_contrast, self.find.as_ref().map(|_| self.look.search));
-        let Metrics { cw, ch, origin, wide_scale } = self.metrics;
+        let Metrics { cw, ch, origin, wide_scale, .. } = self.metrics;
         let size = px(self.look.font_size);
         let font = self.font(false);
         let bold_font = self.font(true);
@@ -603,6 +686,15 @@ impl TerminalView {
                     }
                 }
             }
+        }
+        // 스크롤바 (스크롤백이 있을 때만): 평소엔 흐리게, 올리거나 끌 때 진하게
+        if let Some((track, thumb, _)) = self.scrollbar() {
+            let fg = hsla(th.fg);
+            let active = self.sb_hover || self.sb_drag.is_some();
+            if active {
+                window.paint_quad(fill(track, fg.opacity(0.06)).corner_radii(px(SB_W / 2.0)));
+            }
+            window.paint_quad(fill(thumb, fg.opacity(if active { 0.45 } else { 0.22 })).corner_radii(px(SB_W / 2.0)));
         }
     }
 }
@@ -723,7 +815,13 @@ impl Render for TerminalView {
             .size_full()
             .bg(bg)
             .track_focus(&self.focus)
-            .cursor(if self.hover_link.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+            .cursor(if self.hover_link.is_some() {
+                CursorStyle::PointingHand
+            } else if self.sb_hover || self.sb_drag.is_some() {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
@@ -740,6 +838,40 @@ impl Render for TerminalView {
                     move |bounds, _, window, cx| {
                         let focus = entity.read(cx).focus.clone();
                         entity.update(cx, |this, cx| this.paint(bounds, window, cx));
+                        // 스크롤바를 끄는 동안은 마우스가 터미널 밖(사이드바 손잡이 등)으로 나가도 계속 따라감
+                        if entity.read(cx).sb_drag.is_some() {
+                            let e1 = entity.clone();
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                e1.update(cx, |this, cx| {
+                                    if let Some(grab) = this.sb_drag {
+                                        if ev.pressed_button == Some(MouseButton::Left) {
+                                            this.scroll_thumb_to(ev.position.y - grab);
+                                        } else {
+                                            this.sb_drag = None;
+                                            cx.emit(TermEvent::ScrollbarDrag(false));
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                                cx.stop_propagation();
+                            });
+                            let e2 = entity.clone();
+                            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Capture {
+                                    return;
+                                }
+                                e2.update(cx, |this, cx| {
+                                    if this.sb_drag.take().is_some() {
+                                        cx.emit(TermEvent::ScrollbarDrag(false));
+                                        cx.notify();
+                                    }
+                                });
+                                cx.stop_propagation();
+                            });
+                        }
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                     },
                 )

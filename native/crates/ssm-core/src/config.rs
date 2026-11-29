@@ -158,7 +158,13 @@ impl Paths {
 
     /// `~/.simple-claude-manager/native.json` 경로.
     pub fn native_file(&self) -> Result<PathBuf, String> {
-        Ok(self.app_dir()?.join("native.json"))
+        let dir = self.app_dir()?;
+        let path = dir.join(crate::paths::profile_file_name("native.json"));
+        // 개발판 첫 실행: 운영판 화면 설정을 복사해서 같은 모양으로 시작
+        if !path.exists() && path.file_name() != Some(std::ffi::OsStr::new("native.json")) {
+            let _ = fs::copy(dir.join("native.json"), &path);
+        }
+        Ok(path)
     }
 
     /// `native.json` 을 `T` 로 읽는다. 없거나 깨졌으면 `T::default()`.

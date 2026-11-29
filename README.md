@@ -26,8 +26,13 @@ Claude Code 세션을 탭으로 다루는 Windows 데스크톱 앱입니다.
 **터미널**
 - 웹뷰 없이 직접 그리는 터미널 (GPU 렌더링, 한글 입력, 리가처, 최신 ConPTY 동봉)
 - 탭·좌우 분할·전체화면, 탭을 끌어 다른 창으로 빼거나 붙이기, 브로드캐스트 입력
-- Ctrl+F 스크롤백 검색, 끌어서 선택하면 바로 복사, 링크 열기
-- 탭 점으로 상태 표시: 작업 중(파랑) · 권한 요청(주황) · 완료(초록), 창이 뒤에 있으면 작업 표시줄 깜빡임
+- Ctrl+F 스크롤백 검색, 끌어서 선택하면 바로 복사, 링크 열기, 끌 수 있는 스크롤바
+
+**알림**
+- 탭 점: 작업 중(파랑) · 권한 요청(주황) · 완료(초록). 초록은 그 탭을 누르거나 키를 칠 때까지 남습니다.
+- 작업 표시줄 아이콘에 확인 안 한 탭 수(빨간 뱃지), 창 제목 앞에도 같은 숫자
+- 창이 뒤에 있을 때 끝나거나 권한을 물으면 작업 표시줄 단추가 깜빡이고 강조된 채 남습니다.
+- 설정 → 세션 → 알림에서 셋을 따로 끌 수 있습니다.
 
 **그 밖에**
 - 여러 계정(CLAUDE_CONFIG_DIR) 관리와 계정별 사용량(5시간·주간 한도) 표시
@@ -53,6 +58,8 @@ Claude Code 세션을 탭으로 다루는 Windows 데스크톱 앱입니다.
 
 설정은 `~/.simple-claude-manager/`(`config.json`, `native.json`, `open-sessions.json`)에, 세션 이름·라벨·즐겨찾기·계정은 `~/.claude/` 아래 JSON 파일에 저장합니다. 예전 앱과 같은 파일을 그대로 씁니다.
 
+Tabsy가 연 세션에는 상태 표시용 hook 설정(`--settings`)을 붙입니다. 사용자의 Claude Code 설정 파일은 고치지 않습니다.
+
 ## 소스에서 빌드
 
 [Rust](https://rustup.rs/) (stable)가 필요합니다.
@@ -63,9 +70,7 @@ cargo run -p ssm-gui --bin tabsy      # 개발 실행 (dev.cmd)
 cargo build --release -p ssm-gui      # 배포용 exe
 ```
 
-설치 파일은 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager)로 만듭니다 (`cargo packager --release -p ssm-gui`). `v*` 태그를 올리면 GitHub Actions가 설치 파일을 만들어 서명하고 배포합니다.
-
-구성: `ssm-core`(데이터·세션·계정·업데이트), `ssm-term`(PTY + 터미널 엔진), `ssm-gui`(화면).
+직접 빌드한 exe는 설치된 Tabsy와 따로 돌도록 `-dev`가 붙은 파일을 씁니다. 구조, 배포 방법은 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)에 정리해 두었습니다.
 
 ## 라이선스
 

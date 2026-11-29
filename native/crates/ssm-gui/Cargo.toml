@@ -24,6 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png"], option
 devshot = ["gpui-kit/test-support", "dep:image"]
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_UI_HiDpi"] }
 
 # 설치 파일: `cargo packager --release -p ssm-gui` (native 폴더에서) → target/release/Tabsy_<버전>_x64-setup.exe

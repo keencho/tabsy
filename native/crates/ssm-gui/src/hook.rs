@@ -12,7 +12,10 @@ pub const ENV_PORT: &str = "TABSY_HOOK_PORT";
 pub const ENV_PANE: &str = "TABSY_PANE";
 
 /// 우리가 받는 hook 이벤트
-pub const EVENTS: &[&str] = &["SessionStart", "UserPromptSubmit", "Notification", "PermissionRequest", "Stop", "SessionEnd"];
+pub const EVENTS: &[&str] = &["SessionStart", "UserPromptSubmit", "PreToolUse", "Notification", "PermissionRequest", "Stop", "SessionEnd"];
+
+/// 도구를 쓸 때마다 오는 신호는 claude 를 기다리게 하지 않게 뒤에서 실행 (async)
+const ASYNC_EVENTS: &[&str] = &["PreToolUse"];
 
 /// `--hook=<이벤트>` 이면 Some
 pub fn hook_arg() -> Option<String> {
@@ -41,10 +44,11 @@ pub fn settings_json(exe: &Path) -> String {
     let exe = exe.to_string_lossy().replace('\\', "/");
     let mut hooks = serde_json::Map::new();
     for ev in EVENTS {
-        hooks.insert(
-            ev.to_string(),
-            serde_json::json!([{ "hooks": [{ "type": "command", "command": format!("\"{exe}\" --hook={ev}"), "timeout": 5 }] }]),
-        );
+        let mut h = serde_json::json!({ "type": "command", "command": format!("\"{exe}\" --hook={ev}"), "timeout": 5 });
+        if ASYNC_EVENTS.contains(ev) {
+            h["async"] = serde_json::Value::Bool(true);
+        }
+        hooks.insert(ev.to_string(), serde_json::json!([{ "hooks": [h] }]));
     }
     serde_json::to_string_pretty(&serde_json::json!({ "hooks": hooks })).unwrap_or_default()
 }
@@ -52,7 +56,7 @@ pub fn settings_json(exe: &Path) -> String {
 /// 설정 파일을 앱 폴더에 씀 (exe 경로가 바뀌어도 매번 새로 씀)
 pub fn write_settings(app_dir: &Path) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let path = app_dir.join("tabsy-hooks.json");
+    let path = app_dir.join(ssm_core::profile_file_name("tabsy-hooks.json"));
     std::fs::write(&path, settings_json(&exe)).ok()?;
     Some(path)
 }

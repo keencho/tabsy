@@ -690,8 +690,26 @@ impl SettingsView {
         let pal = s.pal;
         let (restore, oneshot) = (s.cfg.restore_sessions(), s.cfg.show_oneshot());
         let (s1, s2) = (self.shared.clone(), self.shared.clone());
+        let p = s.prefs.clone();
+        let nsw = |id: &'static str, label: &'static str, on: bool, disabled: bool, f: fn(&mut crate::prefs::Prefs, bool)| {
+            let shared = self.shared.clone();
+            Switch::new(id).checked(on && !disabled).disabled(disabled).label(label).on_click(move |v: &bool, _, cx| {
+                let v = *v;
+                shared.update(cx, |s, cx| {
+                    f(&mut s.prefs, v);
+                    cx.notify();
+                })
+            })
+        };
+        let notify = card(pal)
+            .child(heading("알림", None, pal))
+            .child(nsw("n-dots", "탭 상태 점 (작업 중 파랑 · 권한 요청 주황 · 완료 초록)", p.notify_dots, false, |p, v| p.notify_dots = v))
+            .child(nsw("n-badge", "작업 표시줄 뱃지와 창 제목 숫자", p.notify_badge, !p.notify_dots, |p, v| p.notify_badge = v))
+            .child(nsw("n-flash", "창이 뒤에 있을 때 작업 표시줄 깜빡임", p.notify_flash, !p.notify_dots, |p, v| p.notify_flash = v))
+            .child(div().text_xs().text_color(pal.dim).child("점을 끄면 뱃지와 깜빡임도 같이 꺼집니다. Tabsy 가 연 세션에만 나옵니다."));
         v_flex()
             .gap_3()
+            .child(notify)
             .child(
                 card(pal)
                     .child(Switch::new("restore").checked(restore).label("시작할 때 마지막에 열려 있던 세션 다시 열기").on_click(move |v: &bool, _, cx| {

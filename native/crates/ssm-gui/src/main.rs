@@ -39,6 +39,9 @@ macro_rules! font {
     };
 }
 
+/// 창 제목 (개발판은 표시)
+pub const APP_TITLE: &str = if cfg!(debug_assertions) { "Tabsy (dev)" } else { "Tabsy" };
+
 pub fn offscreen() -> bool {
     std::env::args().any(|a| a == "--dev-offscreen")
 }
@@ -50,7 +53,7 @@ pub fn window_options(main: bool, cx: &mut App) -> WindowOptions {
     let bounds = if off { Bounds::new(point(px(-6000.0), px(-6000.0)), win_size) } else { Bounds::centered(None, win_size, cx) };
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("Tabsy".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions { title: Some(APP_TITLE.into()), ..Default::default() }),
         focus: !off,
         // 확인용: 숨긴 채 만들고, 아래에서 화면 밖·맨 뒤로 옮긴 뒤에만 보이게
         show: !off,
@@ -65,6 +68,8 @@ fn main() {
         hook::run(&ev);
         return;
     }
+    // 직접 빌드한 exe(개발판)는 앱 전용 파일을 따로 씀 → 설치된 Tabsy 와 같이 띄워도 서로 안 건드림
+    ssm_core::set_dev_profile(cfg!(debug_assertions));
     let paths = match Paths::detect() {
         Ok(p) => p,
         Err(e) => {
@@ -185,12 +190,33 @@ pub fn flash_window(window: &Window) {
         return;
     }
     let Some(hwnd) = raw_hwnd(window) else { return };
-    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd as _, dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG, uCount: 0, dwTimeout: 0 };
+    // SAFETY: 이 앱이 만든 창의 핸들, 구조체 크기를 맞춰 넘김
+    unsafe {
+        // 이미 앞에 있으면 걸지 않음 ("앞으로 올 때까지" 방식이라 걸면 다른 창에 갔다 와야 꺼짐)
+        if GetForegroundWindow() as isize == hwnd {
+            return;
+        }
+        // 빠르게(0.25초 간격) 2번 깜빡인 뒤 작업 표시줄 단추를 강조한 채로 둠
+        // (Windows 가 진행 중인 깜빡임을 마저 끝내고 멈춰서, 짧고 빠르게 해야 켰을 때 남는 깜빡임이 거의 안 보임)
+        let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd as _, dwFlags: FLASHW_TRAY, uCount: 2, dwTimeout: 250 };
+        FlashWindowEx(&info);
+    }
+}
+
+/// 깜빡임 끄기 (Tabsy 창 어느 것이든 앞으로 오면 모든 창에서)
+#[cfg(windows)]
+pub fn stop_flash(window: &Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let Some(hwnd) = raw_hwnd(window) else { return };
+    let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd as _, dwFlags: FLASHW_STOP, uCount: 0, dwTimeout: 0 };
     // SAFETY: 이 앱이 만든 창의 핸들, 구조체 크기를 맞춰 넘김
     unsafe {
         FlashWindowEx(&info);
     }
 }
+
+#[cfg(not(windows))]
+pub fn stop_flash(_window: &Window) {}
 
 #[cfg(not(windows))]
 pub fn flash_window(_window: &Window) {}
@@ -223,6 +249,151 @@ pub fn set_window_icons(window: &Window) {
 
 #[cfg(not(windows))]
 pub fn set_window_icons(_window: &Window) {}
+
+/// 작업 표시줄 아이콘 오른쪽 아래 뱃지. Some((권한 요청인지, 수)) / None = 지움
+#[cfg(windows)]
+pub fn set_badge(window: &Window, badge: Option<(bool, usize)>) {
+    use windows::core::w;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{ITaskbarList3, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+    thread_local! {
+        static TB: std::cell::RefCell<Option<ITaskbarList3>> = const { std::cell::RefCell::new(None) };
+    }
+    if offscreen() {
+        return;
+    }
+    let Some(hwnd) = raw_hwnd(window) else { return };
+    let hwnd = HWND(hwnd as *mut std::ffi::c_void);
+    TB.with(|tb| {
+        let mut tb = tb.borrow_mut();
+        if tb.is_none() {
+            // SAFETY: GPUI 가 메인 스레드에서 COM 을 초기화해 둠
+            *tb = unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) }.ok().filter(|t| unsafe { t.HrInit() }.is_ok());
+        }
+        let Some(tb) = tb.as_ref() else { return };
+        match badge {
+            None => unsafe {
+                let _ = tb.SetOverlayIcon(hwnd, HICON::default(), w!(""));
+            },
+            Some((perm, n)) => {
+                // SAFETY: 이 앱이 만든 창
+                let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd.0 as _) };
+                let Some(icon) = badge_icon(n, dpi) else { return };
+                let icon = HICON(icon as *mut std::ffi::c_void);
+                let desc: Vec<u16> = format!("{} {n}", if perm { "권한 요청" } else { "완료" }).encode_utf16().chain([0]).collect();
+                unsafe {
+                    let _ = tb.SetOverlayIcon(hwnd, icon, windows::core::PCWSTR(desc.as_ptr()));
+                    let _ = DestroyIcon(icon);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn set_badge(_window: &Window, _badge: Option<(bool, usize)>) {}
+
+/// 뱃지 아이콘: 16px(× 화면 배율) 칸의 오른쪽 아래에 지름 13px 빨간 원 + 흰 숫자(7px, 10 이상은 9+).
+/// 칸을 꽉 채우면 앱 아이콘을 2/3 나 덮어서, 흔한 앱들처럼 작은 원을 구석에 붙임
+#[cfg(windows)]
+fn badge_icon(n: usize, dpi: u32) -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
+    let (s, px) = badge_pixels(n, dpi);
+    icon_from_bgra(s, &px, CreateIconFromResourceEx)
+}
+
+/// 뱃지 그림 (한 변 길이, BGRA 미리 곱한 알파, 위에서부터)
+pub fn badge_pixels(n: usize, dpi: u32) -> (usize, Vec<[u8; 4]>) {
+    let k = dpi.max(96) as f32 / 96.0;
+    let s = ((16.0 * k).round() as usize).max(16);
+    // 4x7 숫자 글꼴 (한 줄 4비트, 왼쪽이 높은 비트)
+    const FONT: [[u8; 7]; 11] = [
+        [6, 9, 9, 9, 9, 9, 6], [4, 12, 4, 4, 4, 4, 14], [6, 9, 1, 2, 4, 8, 15], [14, 1, 1, 6, 1, 1, 14], [9, 9, 9, 15, 1, 1, 1],
+        [15, 8, 8, 14, 1, 1, 14], [6, 8, 8, 14, 9, 9, 6], [15, 1, 2, 2, 4, 4, 4], [6, 9, 9, 6, 9, 9, 6], [6, 9, 9, 7, 1, 1, 6],
+        [0, 0, 4, 14, 4, 0, 0],
+    ];
+    let mut px = vec![[0u8; 4]; s * s]; // BGRA(미리 곱한 알파), 위에서부터
+    let d = 13.0 * k; // 원 지름 (16px 칸의 오른쪽 아래)
+    let (cx, cy) = (s as f32 - d / 2.0, s as f32 - d / 2.0);
+    let r_out = d / 2.0;
+    let ring = k.max(1.0); // 짙은 테두리 두께
+    let put = |px: &mut Vec<[u8; 4]>, x: usize, y: usize, rgb: (u8, u8, u8), a: f32| {
+        if a <= 0.0 {
+            return;
+        }
+        let a = a.min(1.0);
+        let dst = px[y * s + x];
+        let inv = 1.0 - a;
+        px[y * s + x] = [
+            (rgb.2 as f32 * a + dst[0] as f32 * inv) as u8,
+            (rgb.1 as f32 * a + dst[1] as f32 * inv) as u8,
+            (rgb.0 as f32 * a + dst[2] as f32 * inv) as u8,
+            (255.0 * a + dst[3] as f32 * inv) as u8,
+        ];
+    };
+    for y in 0..s {
+        for x in 0..s {
+            let dist = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            // 바깥 짙은 테두리 → 안쪽 빨강
+            put(&mut px, x, y, (0x7F, 0x1D, 0x1D), r_out + 0.5 - dist);
+            put(&mut px, x, y, (0xE5, 0x39, 0x35), r_out - ring + 0.5 - dist);
+        }
+    }
+    let glyphs: Vec<usize> = if n > 9 { vec![9, 10] } else { vec![n.max(1)] };
+    let gs = (k.round() as usize).max(1); // 글자 확대 배수
+    let widths: Vec<usize> = glyphs.iter().map(|&g| if g == 10 { 3 } else { 4 }).collect();
+    let total_w = widths.iter().sum::<usize>() * gs + (glyphs.len() - 1) * gs;
+    let gh = 7 * gs;
+    let x0 = (cx - total_w as f32 / 2.0).round().max(0.0) as usize;
+    let y0 = (cy - gh as f32 / 2.0).round().max(0.0) as usize;
+    let mut gx = x0;
+    for (gi, &g) in glyphs.iter().enumerate() {
+        for (row, bits) in FONT[g].iter().enumerate() {
+            for col in 0..4 {
+                if bits & (8 >> col) != 0 {
+                    for dy in 0..gs {
+                        for dx in 0..gs {
+                            let (x, y) = (gx + col * gs + dx, y0 + row * gs + dy);
+                            if x < s && y < s {
+                                px[y * s + x] = [255, 255, 255, 255];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        gx += (widths[gi] + 1) * gs;
+    }
+    (s, px)
+}
+
+#[cfg(windows)]
+type CreateIconFn = unsafe extern "system" fn(*const u8, u32, windows_sys::core::BOOL, u32, i32, i32, u32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+
+#[cfg(windows)]
+fn icon_from_bgra(s: usize, px: &[[u8; 4]], create: CreateIconFn) -> Option<isize> {
+    // 아이콘 리소스 형식: BITMAPINFOHEADER(높이 2배) + BGRA(아래에서부터) + AND 마스크(4바이트 정렬)
+    let mask_row = s.div_ceil(32) * 4;
+    let mut data = Vec::with_capacity(40 + s * s * 4 + s * mask_row);
+    for v in [40u32, s as u32, (s * 2) as u32] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&32u16.to_le_bytes());
+    data.extend_from_slice(&[0u8; 24]);
+    for y in (0..s).rev() {
+        for x in 0..s {
+            data.extend_from_slice(&px[y * s + x]);
+        }
+    }
+    data.extend(std::iter::repeat_n(0u8, s * mask_row));
+    // SAFETY: 위에서 만든 올바른 형식의 버퍼와 길이를 넘김
+    let h = unsafe { create(data.as_ptr(), data.len() as u32, 1, 0x0003_0000, s as i32, s as i32, 0) };
+    (!h.is_null()).then_some(h as isize)
+}
+
 
 #[cfg(windows)]
 fn hide_offscreen(hwnd: isize, x: i32) {

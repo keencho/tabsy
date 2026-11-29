@@ -93,6 +93,11 @@ pub struct Workspace {
     last_cmd: u64,
     /// pane 별로 마지막에 본 hook 상태 번호
     seen_status: HashMap<String, u64>,
+    /// 터미널 스크롤바를 잡고 있음
+    sb_dragging: bool,
+    /// 마지막으로 그린 뱃지 (권한 요청인지, 수)
+    last_badge: Option<Option<(bool, usize)>>,
+    badge_at: std::time::Instant,
     /// 탭 자동 제목을 맞춘 세션 목록 순번
     title_rev: u64,
     /// 끌고 있는 탭과 마지막 마우스 위치 (창 밖에 놓으면 새 창으로)
@@ -150,6 +155,17 @@ impl Workspace {
             s.windows.retain(|(_, w)| w.upgrade().is_some());
             s.windows.push((handle, ws.clone()));
         });
+        // 이 창이 앞으로 오면 모든 Tabsy 창의 깜빡임을 끔 (작업 표시줄 단추가 하나로 묶여 있어서)
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                crate::stop_flash(window);
+                this.shared.update(cx, |s, cx| {
+                    s.push_cmd(crate::shared::WsCmd::StopFlash);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         // 메인 창 위치·크기 기억 (확인용 숨긴 창은 기록 안 함)
         if is_main && !std::env::args().any(|a| a == "--dev-offscreen") {
             cx.observe_window_bounds(window, |this, window, cx| {
@@ -216,6 +232,9 @@ impl Workspace {
             last_cmd: first_cmd,
             root_focus: cx.focus_handle(),
             seen_status: HashMap::new(),
+            last_badge: None,
+            badge_at: std::time::Instant::now(),
+            sb_dragging: false,
             title_rev: 0,
             tab_drag: None,
             toast: None,
@@ -424,11 +443,15 @@ impl Workspace {
         let Some((ti, pi)) = self.find_pane(pane_id) else { return };
         match ev {
             TermEvent::Copied(t) => self.show_toast(util::copied_label(t), cx),
+            // 스크롤바를 잡는 동안은 사이드바 손잡이를 없앰 (오른쪽으로 벗어나도 잡히지 않게)
+            TermEvent::ScrollbarDrag(on) => self.sb_dragging = *on,
             TermEvent::Typed => {
                 let id = pane_id.to_string();
                 self.shared.update(cx, |s, cx| {
                     if matches!(s.pane_status.get(&id).map(|p| p.state), Some(crate::shared::HookState::Permission)) {
                         s.on_typed(&id);
+                        cx.notify();
+                    } else if s.clear_seen(&id) {
                         cx.notify();
                     }
                 });
@@ -450,6 +473,12 @@ impl Workspace {
             TermEvent::Focused => {
                 self.tabs[ti].focused = pi;
                 self.active = ti;
+                let id = pane_id.to_string();
+                self.shared.update(cx, |s, cx| {
+                    if s.clear_seen(&id) {
+                        cx.notify();
+                    }
+                });
             }
             TermEvent::Input(bytes) => {
                 // 브로드캐스트: 탭 안 살아 있는 pane 모두에
@@ -471,7 +500,30 @@ impl Workspace {
     }
 
     /// 창 사이 명령 처리 (세션 탭 닫기, 세션 탭으로 이동, 업데이트 묻기)
+    /// 작업 표시줄 뱃지 (권한 요청 + 완료 탭 수). 상태가 바뀔 때마다 불려서 최소화 중에도 갱신됨.
+    /// Explorer 가 다시 시작되면 뱃지가 사라지므로 30초마다 다시 붙임
+    fn update_badge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let badge = self.badge_value(cx);
+        let stale = badge.is_some() && self.badge_at.elapsed() > Duration::from_secs(30);
+        if self.last_badge != Some(badge) || stale {
+            self.last_badge = Some(badge);
+            self.badge_at = std::time::Instant::now();
+            crate::set_badge(window, badge);
+        }
+    }
+
+    /// 뱃지·창 제목 숫자 (권한 요청인지, 권한 요청 + 완료 탭 수). 옵션이 꺼져 있으면 None
+    fn badge_value(&self, cx: &App) -> Option<(bool, usize)> {
+        let s = self.shared.read(cx);
+        if !(s.prefs.notify_dots && s.prefs.notify_badge) {
+            return None;
+        }
+        let (perm, done) = s.attention();
+        (perm + done > 0).then_some((perm > 0, perm + done))
+    }
+
     fn process_cmds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_badge(window, cx);
         // hook 이 알려 준 새 세션 id 따라가기 + 새 권한 요청·완료는 창이 뒤에 있으면 깜빡여 알림
         {
             let s = self.shared.read(cx);
@@ -494,7 +546,8 @@ impl Workspace {
                     }
                 }
             }
-            if alert && !window.is_window_active() {
+            if alert && s.prefs.notify_dots && s.prefs.notify_flash {
+                // 이미 앞에 있는지는 flash_window 가 Windows 에 직접 물어봄 (GPUI 의 활성 표시는 잠깐 늦을 수 있음)
                 crate::flash_window(window);
             }
         }
@@ -528,6 +581,7 @@ impl Workspace {
                         window.activate_window();
                     }
                 }
+                crate::shared::WsCmd::StopFlash => crate::stop_flash(window),
                 crate::shared::WsCmd::AskUpdate => {
                     if self.is_main {
                         self.ask_update(window, cx);
@@ -1027,7 +1081,8 @@ impl Workspace {
                 best
             };
             let status_tip = status.as_ref().map(|(st, d)| if d.is_empty() { st.label().to_string() } else { format!("{}: {d}", st.label()) });
-            let status_color = status.as_ref().map(|(st, _)| match st {
+            let show_dots = self.shared.read(cx).prefs.notify_dots;
+            let status_color = status.as_ref().filter(|_| show_dots).map(|(st, _)| match st {
                 crate::shared::HookState::Permission => pal.warn,
                 crate::shared::HookState::Working => pal.accent,
                 _ => pal.ok,
@@ -1105,6 +1160,16 @@ impl Workspace {
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         this.active = i;
                         this.focus_active(window, cx);
+                        let ids: Vec<String> = this.tabs.get(i).map(|t| t.panes.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
+                        this.shared.update(cx, |s, cx| {
+                            let mut any = false;
+                            for id in &ids {
+                                any |= s.clear_seen(id);
+                            }
+                            if any {
+                                cx.notify();
+                            }
+                        });
                         if ev.click_count() >= 2 {
                             this.rename_tab(i, window, cx);
                         }
@@ -1428,19 +1493,8 @@ impl Render for Workspace {
         self.sync_looks(cx);
         // 창 제목 = 활성 탭 제목
         self.sync_titles(cx);
-        // 지금 보고 있는 세션 (사이드바 강조): 앞에 있는 창 기준. 보고 있는 탭의 완료 표시는 지움
+        // 지금 보고 있는 세션 (사이드바 강조): 앞에 있는 창 기준. 완료 표시는 탭을 누르거나 키를 칠 때까지 남김
         if window.is_window_active() {
-            if let Some(t) = self.tabs.get(self.active) {
-                let ids: Vec<String> = t.panes.iter().map(|p| p.id.clone()).collect();
-                if ids.iter().any(|id| matches!(self.shared.read(cx).pane_status.get(id).map(|p| p.state), Some(crate::shared::HookState::Done | crate::shared::HookState::Waiting))) {
-                    self.shared.update(cx, |s, cx| {
-                        for id in &ids {
-                            s.clear_seen(id);
-                        }
-                        cx.notify();
-                    });
-                }
-            }
             let cur = self.tabs.get(self.active).and_then(|t| t.panes.get(t.focused)).and_then(|p| p.launch.session_id.clone());
             if self.shared.read(cx).active_session != cur {
                 self.shared.update(cx, |s, cx| {
@@ -1449,7 +1503,13 @@ impl Render for Workspace {
                 });
             }
         }
-        let title = self.tabs.get(self.active).map(|t| t.title().to_string()).unwrap_or_else(|| "Tabsy".into());
+        // 창 제목: 권한 요청 + 완료 탭 수 (작업 표시줄 뱃지는 update_badge 에서)
+        let badge = self.badge_value(cx);
+        let base = self.tabs.get(self.active).map(|t| t.title().to_string()).map(|t| if cfg!(debug_assertions) { format!("{t} — Tabsy (dev)") } else { t }).unwrap_or_else(|| crate::APP_TITLE.into());
+        let title = match badge {
+            Some((_, n)) => format!("({n}) {base}"),
+            None => base,
+        };
         window.set_window_title(&title);
 
         let tabs = self.render_tabs(cx);
@@ -1534,14 +1594,15 @@ impl Render for Workspace {
             .top_0()
             .bottom_0()
             .w(px(10.0))
-            .when(right, |e| e.right(px(sidebar_w - 5.0)))
-            .when(!right, |e| e.left(px(sidebar_w - 5.0)))
+            // 대부분 사이드바 쪽에 걸침 (터미널 쪽은 2px만: 터미널 스크롤바와 안 겹치게)
+            .when(right, |e| e.right(px(sidebar_w - 8.0)).justify_start())
+            .when(!right, |e| e.left(px(sidebar_w - 8.0)).justify_end())
             .group("sb-resize")
             .flex()
-            .justify_center()
             .cursor_col_resize()
             // 올리면 경계 자리에 강조선
-            .child(div().w(px(2.0)).h_full().group_hover("sb-resize", |s| s.bg(pal.accent.opacity(0.7))))
+            // 강조선은 경계 자리에
+            .child(div().w(px(2.0)).h_full().when(right, |e| e.ml(px(1.0))).when(!right, |e| e.mr(px(1.0))).group_hover("sb-resize", |s| s.bg(pal.accent.opacity(0.7))))
             .on_drag(SidebarResize, |r, _, _, cx| cx.new(|_| r.clone()));
         let root = root.on_drag_move(cx.listener(move |this, ev: &DragMoveEvent<SidebarResize>, _, cx| {
             let x = if right { ev.bounds.right() - ev.event.position.x } else { ev.event.position.x - ev.bounds.left() };
@@ -1554,10 +1615,11 @@ impl Render for Workspace {
             });
         }));
         let root = root.relative();
+        let handle = (!self.sb_dragging).then_some(handle);
         if right {
-            root.child(main).child(sidebar).child(handle)
+            root.child(main).child(sidebar).children(handle)
         } else {
-            root.child(sidebar).child(main).child(handle)
+            root.child(sidebar).child(main).children(handle)
         }
     }
 }

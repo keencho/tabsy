@@ -43,7 +43,7 @@ pub fn split_session_args(args: &[String]) -> (Option<String>, Vec<String>) {
 
 impl Paths {
     pub fn open_sessions_file(&self) -> Result<PathBuf, String> {
-        Ok(self.app_dir()?.join("open-sessions.json"))
+        Ok(self.app_dir()?.join(crate::paths::profile_file_name("open-sessions.json")))
     }
 
     pub fn load_open_sessions(&self) -> Vec<OpenSessionEntry> {

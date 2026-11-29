@@ -60,6 +60,8 @@ pub enum WsCmd {
     FocusSession(String),
     /// 업데이트 설치를 물어봄 (메인 창만)
     AskUpdate,
+    /// 모든 창의 작업 표시줄 깜빡임 끄기 (Tabsy 창이 앞으로 옴)
+    StopFlash,
 }
 
 /// hook 으로 받은 pane 상태 (탭 점)
@@ -628,6 +630,12 @@ impl Shared {
                 self.pane_status.remove(pane);
             }
             "UserPromptSubmit" => self.set_status(pane, HookState::Working, String::new()),
+            // 도구를 쓰기 시작함: 끝난 뒤(초록) 에이전트 완료 알림 등으로 다시 일을 시작해도 파랑으로
+            "PreToolUse" => {
+                if !matches!(self.pane_status.get(pane).map(|p| p.state), Some(HookState::Working)) {
+                    self.set_status(pane, HookState::Working, String::new());
+                }
+            }
             "PermissionRequest" => self.set_status(pane, HookState::Permission, s("tool_name")),
             "Notification" => {
                 let msg = s("message");
@@ -644,6 +652,20 @@ impl Shared {
             }
             _ => {}
         }
+    }
+
+    /// (권한 요청 탭 수, 완료·입력 대기 탭 수) — 모든 창 합계 (작업 표시줄 뱃지·창 제목)
+    pub fn attention(&self) -> (usize, usize) {
+        let mut perm = 0;
+        let mut done = 0;
+        for st in self.pane_status.values() {
+            match st.state {
+                HookState::Permission => perm += 1,
+                HookState::Done | HookState::Waiting => done += 1,
+                HookState::Working => {}
+            }
+        }
+        (perm, done)
     }
 
     /// 사용자가 pane 에 키를 눌렀으면: 권한 요청은 답한 것으로 보고 다시 작업 중

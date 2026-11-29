@@ -30,7 +30,7 @@ pub use oauth::{
     AccountOauthUsage, OauthQuota, OauthRound, OauthUsage, ScopedQuota, OAUTH_USAGE_URL,
 };
 pub use open_sessions::{split_session_args, OpenSessionEntry};
-pub use paths::{Paths, APP_DIR_NAME, LEGACY_APP_DIR_NAME};
+pub use paths::{profile_file_name, set_dev_profile, Paths, APP_DIR_NAME, LEGACY_APP_DIR_NAME};
 pub use sessions::{
     decode_folder_to_path, encode_path_to_folder, extract_first_prompt_from_jsonl,
     sort_sessions_by_modified, ProjectInfo, SessionInfo,

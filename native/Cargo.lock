@@ -6887,7 +6887,7 @@ dependencies = [
 
 [[package]]
 name = "ssm-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6901,7 +6901,7 @@ dependencies = [
 
 [[package]]
 name = "ssm-gui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "futures",
@@ -6913,13 +6913,14 @@ dependencies = [
  "ssm-core",
  "ssm-term",
  "uuid",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winresource",
 ]
 
 [[package]]
 name = "ssm-term"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "alacritty_terminal",
  "linkify",

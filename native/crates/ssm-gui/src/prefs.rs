@@ -38,6 +38,12 @@ pub struct Prefs {
     pub open_new_window: bool,
     /// Claude Code 권한 모드 ("" = Claude 설정 따름). None = 아직 안 고름 (옛 '권한 무시' 값을 따름)
     pub permission_mode: Option<String>,
+    /// 탭 상태 점 (끄면 뱃지·깜빡임도 꺼짐)
+    pub notify_dots: bool,
+    /// 작업 표시줄 뱃지 + 창 제목 숫자
+    pub notify_badge: bool,
+    /// 작업 표시줄 깜빡임
+    pub notify_flash: bool,
     pub maximized: bool,
 }
 
@@ -60,6 +66,9 @@ impl Default for Prefs {
             window: None,
             open_new_window: false,
             permission_mode: None,
+            notify_dots: true,
+            notify_badge: true,
+            notify_flash: true,
             maximized: false,
         }
     }

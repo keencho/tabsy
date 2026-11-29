@@ -10,6 +10,25 @@ pub const APP_DIR_NAME: &str = ".simple-claude-manager";
 /// 옛 앱 설정 폴더 이름. 새 폴더가 없으면 rename 으로 옮긴다.
 pub const LEGACY_APP_DIR_NAME: &str = ".keencho-claude";
 
+/// 개발판(직접 빌드한 exe)이면 앱 전용 파일 이름에 `-dev` 를 붙여 운영판과 따로 씀
+static DEV_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 개발판 여부 설정 (앱 시작할 때 한 번)
+pub fn set_dev_profile(on: bool) {
+    DEV_PROFILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 개발판이면 `name-dev.ext`, 아니면 그대로
+pub fn profile_file_name(name: &str) -> String {
+    if !DEV_PROFILE.load(std::sync::atomic::Ordering::Relaxed) {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-dev.{ext}"),
+        None => format!("{name}-dev"),
+    }
+}
+
 /// 모든 파일 경로의 기준이 되는 홈 디렉터리.
 ///
 /// 테스트에서는 임시 폴더를 넣어 실제 홈을 건드리지 않는다.
