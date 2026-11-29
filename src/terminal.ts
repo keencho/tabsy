@@ -1,10 +1,15 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen, emit } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { open as openExternal } from "@tauri-apps/plugin-shell";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SerializeAddon } from "@xterm/addon-serialize";
+import { WebglAddon } from "@xterm/addon-webgl";
+import { SearchAddon } from "@xterm/addon-search";
+import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
+import { ClipboardAddon } from "@xterm/addon-clipboard";
 import "@xterm/xterm/css/xterm.css";
 import "./terminal.css";
 import "./fonts.css";
@@ -70,6 +75,9 @@ interface Pane {
   cwd: string | null;
   env?: Record<string, string>;
   accountName?: string | null;
+  // Claude session this pane runs. Known up front (the backend hands out ids
+  // for new sessions too), so title sync and "focus open tab" can key on it.
+  sessionId: string | null;
   fontSize: number;
   paneEl: HTMLElement;
   headerEl: HTMLElement;
@@ -77,6 +85,9 @@ interface Pane {
   term: Terminal;
   fit: FitAddon;
   serialize: SerializeAddon;
+  search: SearchAddon;
+  // WebGL 컨텍스트를 잃으면 dispose하고 null로 떨어뜨린다(= DOM 렌더러로 복귀).
+  webgl: WebglAddon | null;
   exited: boolean;
 }
 
@@ -120,6 +131,10 @@ let currentTheme: TerminalTheme = getTheme(null);
 applyUiTheme(currentTheme.ui);
 
 const scoped = { target: { kind: "AnyLabel" as const, label: myLabel } };
+
+// 프로그래밍 폰트가 리가처를 만드는 연산자 문자들의 연속 구간.
+// $ @ % 는 셸 출력에 자주 나오고 리가처도 거의 없어서 뺐다.
+const LIGATURE_RUN = /[=!<>+*/&|~^:.?#;-]{2,}/g;
 
 const CLOSE_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
 const ZOOM_OUT_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 3h6M3 9v6m0-6h6M3 9l6 6m12-6v6m0-6h-6m6 0l-6 6M9 21H3m0 0v-6"/></svg>`;
@@ -176,6 +191,37 @@ function getActivePane(): { tab: Tab; pane: Pane } | null {
 
 function stripSuffix(s: string): string { return s.replace(/ \(\d+\)$/, ""); }
 
+function sessionIdFromArgs(args: string[]): string | null {
+  const i = args.findIndex(a => a === "--resume" || a === "--session-id");
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : null;
+}
+
+// Tab titles are "project:name" (or just "project" for an unnamed session).
+function titleWithName(baseTitle: string, name: string): string {
+  const project = baseTitle.split(":")[0];
+  return name ? `${project}:${name}` : project;
+}
+
+function setPaneTitle(tab: Tab, pane: Pane, base: string, kind: "manual" | "auto" | "none") {
+  pane.baseTitle = base;
+  // Free the old title first so chooseTitle doesn't count this pane against itself.
+  pane.title = "";
+  pane.title = chooseTitle(base);
+  const tip = kind === "manual" ? "직접 붙인 이름" : kind === "auto" ? "자동 제목 (Claude가 붙임)" : "";
+  const headerTitle = pane.headerEl.querySelector(".pane-header-title") as HTMLElement;
+  headerTitle.textContent = pane.title;
+  headerTitle.title = tip;
+  if (tab.panes[0] === pane) {
+    const tabTitle = tab.tabBtnEl.querySelector(".tab-title") as HTMLElement;
+    tabTitle.textContent = pane.title;
+    tabTitle.title = tip;
+  }
+}
+
+function announceActiveSession(pane: Pane | null) {
+  void emit("active-session-changed", { session_id: pane?.sessionId ?? null });
+}
+
 function chooseTitle(base: string): string {
   const taken = new Set<string>();
   for (const t of tabs.values()) for (const p of t.panes) taken.add(p.title);
@@ -203,6 +249,20 @@ function normalizeRatios(tab: Tab) {
   const sum = tab.ratios.reduce((a, b) => a + b, 0);
   if (sum > 0) tab.ratios = tab.ratios.map(r => r / sum);
   else tab.ratios = tab.panes.map(() => 1 / tab.panes.length);
+}
+
+// ---------- 링크 열기 ----------
+// 터미널 안의 링크는 반드시 OS에 넘겨야 한다. 웹뷰의 window.open을 쓰면
+// 앱 자체가 그 URL로 이동해버릴 수 있다.
+// OSC 8은 임의의 스킴을 실어보낼 수 있으므로 화이트리스트로 거른다.
+const SAFE_LINK_SCHEMES = new Set(["http:", "https:", "file:", "mailto:"]);
+
+function openLink(uri: string) {
+  let scheme: string;
+  try { scheme = new URL(uri).protocol; }
+  catch { return; }
+  if (!SAFE_LINK_SCHEMES.has(scheme)) return;
+  void openExternal(uri).catch(() => {});
 }
 
 // ---------- Theme hot-swap ----------
@@ -487,13 +547,34 @@ function createPane(init: { id: string; baseTitle: string; title: string; sshArg
     fontSize: FONT_DEFAULT,
     cursorBlink: true,
     cursorStyle: "block",
-    scrollback: 10000,
+    scrollback: 50000,
     allowProposedApi: true,
-    minimumContrastRatio: 4.5,
+    // minimumContrastRatio를 1보다 크게 두면 xterm이 대비를 맞추려고 색을
+    // 임의로 밝게 끌어올린다. Claude Code가 의도한 흐린 힌트 텍스트나 diff
+    // 배경이 원본과 다르게 보이는 원인이라 끈다(1 = 보정 없음).
+    minimumContrastRatio: 1,
     lineHeight: 1.08,
+    // 기본 구분자에는 / . : 가 들어있어서 `src/terminal.ts:1379` 같은 경로를
+    // 더블클릭으로 한 번에 잡지 못한다. 공백류만 구분자로 둔다.
+    wordSeparator: " ()[]{}',\"`",
+    // OSC 8 하이퍼링크(Claude Code가 파일 경로 등에 붙인다) 클릭 처리.
+    // WebLinksAddon은 정규식으로 찾은 http(s)만 보므로 그것과는 별개다.
+    linkHandler: {
+      activate: (_ev, text) => openLink(text),
+      // file:// 같은 비-HTTP 스킴도 받아야 파일 경로 링크가 동작한다.
+      // 임의 스킴이 그대로 셸에 넘어가지 않도록 openLink에서 화이트리스트를 건다.
+      allowNonHttpProtocols: true,
+    },
   });
   term.attachCustomKeyEventHandler((ev) => {
     if (ev.type !== "keydown") return true;
+    // IME 조합 중에는 무조건 xterm에 넘긴다.
+    // xterm의 _keyDown은 이 핸들러를 _compositionHelper.keydown()보다 *먼저* 부른다.
+    // 여기서 false를 반환하면 CompositionHelper가 통째로 스킵되는데, 그러면
+    //  - _finalizeComposition(false)로 취소돼야 할 setTimeout 전송이 살아남아 → 글자 중복
+    //  - keyCode 229 경로(_handleAnyTextareaChanges)가 안 돌아 → 글자 누락
+    // 둘 다 발생한다. 조합 중 키는 전부 xterm이 처리해야 한다.
+    if (ev.isComposing || ev.keyCode === 229) return true;
     // Shift+Enter / Ctrl+Enter → Option+Enter sequence (ESC+CR), which
     // Claude Code CLI interprets as "insert newline in prompt".
     if (ev.key === "Enter" && (ev.shiftKey || ev.ctrlKey) && !ev.altKey && !ev.metaKey) {
@@ -508,10 +589,58 @@ function createPane(init: { id: string; baseTitle: string; title: string; sshArg
   });
   const fit = new FitAddon();
   const serialize = new SerializeAddon();
+  const search = new SearchAddon();
   term.loadAddon(fit);
-  term.loadAddon(new WebLinksAddon());
+  term.loadAddon(new WebLinksAddon((_ev, uri) => openLink(uri)));
   term.loadAddon(serialize);
+  term.loadAddon(search);
+  // OSC 52 — CLI가 클립보드에 쓸 수 있게 한다.
+  term.loadAddon(new ClipboardAddon());
+  // 이모지/조합 문자/한글의 셀 폭을 최신 규칙으로 계산한다. 이게 없으면
+  // 박스 드로잉과 이모지가 섞인 줄에서 폭이 1칸씩 어긋난다.
+  term.loadAddon(new UnicodeGraphemesAddon());
+  term.unicode.activeVersion = "15-graphemes";
   term.open(xtermEl);
+
+  // ---- 리가처 ----
+  // Cascadia Code는 리가처 폰트인데 xterm은 셀 단위로 그려서 =>, !=, -> 가
+  // 붙지 않는다. registerCharacterJoiner로 "이 구간은 한 덩어리"라고 알려주면
+  // 브라우저 텍스트 셰이핑이 폰트의 리가처를 적용한다. open() 이후에만 호출 가능.
+  //
+  // 공식 @xterm/addon-ligatures는 쓸 수 없다 — 의존하는 font-finder /
+  // font-ligatures가 파일시스템에서 폰트를 읽는 Node 전용 패키지라
+  // 웹뷰에서 동작하지 않는다. 그래서 연산자 문자 런을 직접 잇는다.
+  // 폰트에 해당 리가처가 없으면 그냥 원래대로 그려지므로 손해는 없다.
+  term.registerCharacterJoiner((text) => {
+    const ranges: [number, number][] = [];
+    LIGATURE_RUN.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = LIGATURE_RUN.exec(text)) !== null) {
+      ranges.push([m.index, m.index + m[0].length]);
+    }
+    return ranges;
+  });
+
+  // WebGL 렌더러는 반드시 open() 이후에 붙인다.
+  // 기본 DOM 렌더러는 선택 영역을 마우스 이동마다 span으로 다시 만들기 때문에
+  // 드래그 선택과 스크롤이 눈에 띄게 밀린다. WebGL은 텍스처 아틀라스 + GPU라
+  // 그 비용이 사라지고, 한글처럼 폭이 다른 글리프도 셀 격자에 맞춰 그린다.
+  let webgl: WebglAddon | null = null;
+  try {
+    const w = new WebglAddon();
+    // 컨텍스트 손실(GPU 리셋, 드라이버 갱신 등)은 정상적으로 일어날 수 있다.
+    // 이때 addon을 붙들고 있으면 화면이 죽으므로 버리고 DOM 렌더러로 돌아간다.
+    w.onContextLoss(() => {
+      w.dispose();
+      if (pane) pane.webgl = null;
+    });
+    term.loadAddon(w);
+    webgl = w;
+  } catch {
+    // WebGL을 못 쓰는 환경(원격 데스크톱, 소프트웨어 렌더링 등)에서는
+    // 조용히 DOM 렌더러로 둔다. 느릴 뿐 동작에는 문제가 없다.
+    webgl = null;
+  }
 
   const pane: Pane = {
     id: init.id,
@@ -521,14 +650,23 @@ function createPane(init: { id: string; baseTitle: string; title: string; sshArg
     cwd: init.cwd,
     fontSize: FONT_DEFAULT,
     paneEl, headerEl, xtermEl,
-    term, fit, serialize,
+    term, fit, serialize, search, webgl,
     env: init.env,
     accountName: init.accountName ?? null,
+    sessionId: sessionIdFromArgs(init.sshArgs),
     exited: false,
   };
 
+  // 드래그 선택 즉시 복사 — 이 페인에서 시작한 좌클릭 드래그만 대상 (아래 Clipboard 참고)
+  xtermEl.addEventListener("mousedown", (e) => {
+    if (e.button === 0) selectingPane = pane;
+  });
+
   // Focus on click anywhere in pane (resolve current tab dynamically)
-  paneEl.addEventListener("mousedown", () => {
+  paneEl.addEventListener("mousedown", (e) => {
+    // find bar 안을 클릭한 경우엔 터미널로 포커스를 되돌리면 안 된다.
+    // (되돌리면 검색어를 한 글자도 못 친다)
+    if ((e.target as HTMLElement).closest(".find-bar")) return;
     const r = findPane(pane.id);
     if (!r) return;
     const { tab } = r;
@@ -654,13 +792,15 @@ async function addTab(payload: AddTabPayload) {
   applyFocusStyles(tab);
 
   // Track this window's active session for the status bar.
-  const _resumeIdx = pane.sshArgs.indexOf("--resume");
-  const _sid = _resumeIdx >= 0 && _resumeIdx + 1 < pane.sshArgs.length ? pane.sshArgs[_resumeIdx + 1] : null;
-  _localActiveSessionId = _sid;
-  _newSessionDiscoveryStart = _sid ? null : Date.now() - 5000;
+  _localActiveSessionId = pane.sessionId;
+  _newSessionDiscoveryStart = pane.sessionId ? null : Date.now() - 5000;
   void _refetchLocalSession();
 
   if (adopt) {
+    void invoke<string | null>("session_id_for_terminal", { terminalId: pane.id }).then((sid) => {
+      if (sid) pane.sessionId = sid;
+      if (activeTabId === tabId) announceActiveSession(pane);
+    }).catch(() => {});
     if (initialContent) pane.term.write(initialContent);
     const queued = pendingOutput.get(pane.id);
     if (queued) {
@@ -674,14 +814,21 @@ async function addTab(payload: AddTabPayload) {
   }
 
   try {
-    await invoke("pty_spawn", {
+    pane.sessionId = await invoke<string>("pty_spawn", {
       terminalId: pane.id,
       sshArgs: payload.ssh_args,
       cwd: payload.cwd ?? null,
       rows: pane.term.rows || 24,
       cols: pane.term.cols || 80,
       env: payload.env ?? null,
+      title: baseTitle,
+      accountName: payload.account_name ?? null,
     });
+    if (activeTabId === tabId) {
+      _localActiveSessionId = pane.sessionId;
+      _newSessionDiscoveryStart = null;
+      announceActiveSession(pane);
+    }
     pane.term.focus();
     updateWindowTitle();
   } catch (e) {
@@ -731,9 +878,9 @@ function setActiveTab(tabId: string) {
     });
     p.term.focus();
     // Track this window's own active session (per-window, not global).
-    const resumeIdx = p.sshArgs.indexOf("--resume");
-    const sid = resumeIdx >= 0 && resumeIdx + 1 < p.sshArgs.length ? p.sshArgs[resumeIdx + 1] : null;
+    const sid = p.sessionId;
     _localActiveSessionId = sid;
+    announceActiveSession(p);
     // For new (no-resume) sessions, we don't have an id yet. Remember open time
     // so we can discover the id once Claude writes the jsonl file.
     if (!sid) {
@@ -771,13 +918,15 @@ async function splitTab(tab: Tab, from: Pane, sshArgs: string[], baseTitle: stri
   applyFocusStyles(tab);
 
   try {
-    await invoke("pty_spawn", {
+    pane.sessionId = await invoke<string>("pty_spawn", {
       terminalId: newId,
       sshArgs,
       cwd: from.cwd,
       rows: pane.term.rows || 24,
       cols: pane.term.cols || 80,
       env: from.env ?? null,
+      title: baseTitle,
+      accountName: from.accountName ?? null,
     });
     pane.term.focus();
     updateWindowTitle();
@@ -809,6 +958,7 @@ async function closePane(terminalId: string) {
   if (!r) return;
   const { tab, pane, index } = r;
 
+  closeFindIfPane(terminalId);
   killPtysInBackground([terminalId]);
   pane.term.dispose();
 
@@ -993,17 +1143,57 @@ document.addEventListener("wheel", (e) => {
 }, { capture: true, passive: false });
 
 // ---------- Clipboard ----------
+// 복사 알림 토스트 (simple-ssh-client 와 같은 모양). 연속 복사 시 마지막 것만 보인다.
+// 한글/이모지는 UTF-16 길이와 보이는 글자 수가 달라서 Array.from 으로 센다.
+let toastEl: HTMLDivElement | null = null;
+let toastTimer: number | undefined;
+function showCopiedToast(text: string) {
+  const chars = Array.from(text).length;
+  const lines = text.split("\n").length;
+  if (!toastEl) {
+    toastEl = document.createElement("div");
+    toastEl.className = "copy-toast";
+    toastEl.setAttribute("aria-live", "polite");
+    document.body.appendChild(toastEl);
+  }
+  toastEl.textContent = lines > 1 ? `${lines}줄 · ${chars}자 복사됨` : `${chars}자 복사됨`;
+  // 애니메이션 재시작
+  toastEl.classList.remove("show");
+  void toastEl.offsetWidth;
+  toastEl.classList.add("show");
+  if (toastTimer !== undefined) clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => toastEl?.classList.remove("show"), 1400);
+}
+
+async function writeClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    showCopiedToast(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 선택 즉시 복사 (simple-ssh-client 와 같은 방식).
+// onSelectionChange 는 드래그 중 매 프레임 터지므로 쓰지 않고, 페인에서 시작한
+// 드래그의 mouseup 만 본다. 드래그가 페인 밖에서 끝날 수 있어 up 은 document 에서 받는다.
+// 더블클릭(단어 선택)도 mousedown→mouseup 이라 같이 처리된다.
+let selectingPane: Pane | null = null;
+document.addEventListener("mouseup", () => {
+  const p = selectingPane;
+  selectingPane = null;
+  if (!p || !p.term.hasSelection()) return;
+  const sel = p.term.getSelection();
+  if (sel) void writeClipboard(sel);
+});
+
 async function copyActiveSelection(): Promise<boolean> {
   const ap = getActivePane();
   if (!ap) return false;
   const sel = ap.pane.term.getSelection();
   if (!sel) return false;
-  try {
-    await navigator.clipboard.writeText(sel);
-    return true;
-  } catch {
-    return false;
-  }
+  return writeClipboard(sel);
 }
 
 function sendTextToActivePty(text: string) {
@@ -1044,6 +1234,108 @@ async function pasteToActive() {
   sendTextToActivePty(text);
 }
 
+// ---------- Scrollback 검색 (Ctrl+F) ----------
+// 활성 pane 위에 떠 있는 작은 find bar. pane 하나당 하나만 뜨고,
+// 다른 pane에서 다시 열면 이전 것은 정리한다.
+interface FindBar {
+  el: HTMLElement;
+  input: HTMLInputElement;
+  countEl: HTMLElement;
+  paneId: string;
+  // onDidChangeResults 구독. 닫을 때 반드시 끊어야 한다 —
+  // 안 그러면 find bar를 열 때마다 같은 pane에 구독이 쌓인다.
+  resultsSub: { dispose(): void };
+}
+let findBar: FindBar | null = null;
+
+function searchDecorations() {
+  const accent = currentTheme.ui.accent;
+  return {
+    matchBackground: currentTheme.ui.bg4,
+    matchOverviewRuler: accent,
+    activeMatchBackground: accent,
+    activeMatchColorOverviewRuler: accent,
+  };
+}
+
+function runFind(dir: 1 | -1) {
+  if (!findBar) return;
+  const r = findPane(findBar.paneId);
+  if (!r) { closeFind(); return; }
+  const term = findBar.input.value;
+  if (!term) { r.pane.search.clearDecorations(); findBar.countEl.textContent = ""; return; }
+  const opts = { decorations: searchDecorations(), incremental: dir === 1 };
+  if (dir === 1) r.pane.search.findNext(term, opts);
+  else r.pane.search.findPrevious(term, { ...opts, incremental: false });
+}
+
+function closeFind(refocus = true) {
+  if (!findBar) return;
+  const r = findPane(findBar.paneId);
+  r?.pane.search.clearDecorations();
+  findBar.resultsSub.dispose();
+  findBar.el.remove();
+  const paneId = findBar.paneId;
+  findBar = null;
+  if (refocus) findPane(paneId)?.pane.term.focus();
+}
+
+// pane이 닫히거나 탭이 바뀔 때 남은 find bar를 치운다.
+function closeFindIfPane(paneId: string) {
+  if (findBar && findBar.paneId === paneId) closeFind(false);
+}
+
+function openFind() {
+  const ap = getActivePane();
+  if (!ap) return;
+  // 이미 같은 pane에 열려 있으면 입력만 다시 잡는다.
+  if (findBar && findBar.paneId === ap.pane.id) { findBar.input.select(); findBar.input.focus(); return; }
+  closeFind(false);
+
+  const el = document.createElement("div");
+  el.className = "find-bar";
+  el.innerHTML = `
+    <input class="find-input" type="text" placeholder="검색" spellcheck="false" />
+    <span class="find-count"></span>
+    <button class="find-btn find-prev" title="이전 (Shift+Enter)">&#8593;</button>
+    <button class="find-btn find-next" title="다음 (Enter)">&#8595;</button>
+    <button class="find-btn find-close" title="닫기 (Esc)">${CLOSE_SVG}</button>
+  `;
+  ap.pane.paneEl.appendChild(el);
+
+  const input = el.querySelector(".find-input") as HTMLInputElement;
+  const countEl = el.querySelector(".find-count") as HTMLElement;
+  const resultsSub = ap.pane.search.onDidChangeResults(({ resultIndex, resultCount }) => {
+    if (!findBar || findBar.paneId !== ap.pane.id) return;
+    findBar.countEl.textContent = resultCount === 0
+      ? (findBar.input.value ? "결과 없음" : "")
+      : `${resultIndex + 1}/${resultCount}`;
+  });
+  findBar = { el, input, countEl, paneId: ap.pane.id, resultsSub };
+
+  // 선택된 텍스트가 있으면 검색어로 미리 채운다.
+  if (ap.pane.term.hasSelection()) {
+    const sel = ap.pane.term.getSelection();
+    if (sel && !sel.includes("\n")) input.value = sel;
+  }
+
+  input.addEventListener("input", () => runFind(1));
+  // 검색창 안에서는 앱 단축키가 아니라 검색 조작이 우선이다.
+  input.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); runFind(e.shiftKey ? -1 : 1); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeFind(); }
+  }, { capture: true });
+
+  el.querySelector(".find-prev")!.addEventListener("click", () => runFind(-1));
+  el.querySelector(".find-next")!.addEventListener("click", () => runFind(1));
+  el.querySelector(".find-close")!.addEventListener("click", () => closeFind());
+
+  input.select();
+  input.focus();
+  if (input.value) runFind(1);
+}
+
 function hasSelectionInActivePane(): boolean {
   const ap = getActivePane();
   return !!ap && ap.pane.term.hasSelection();
@@ -1060,6 +1352,9 @@ function isOurShortcut(e: KeyboardEvent): boolean {
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyC" && hasSelectionInActivePane()) return true;
   if (e.ctrlKey && !e.shiftKey && !e.altKey && e.code === "KeyV") return true;
   if (e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return true;
+  if (e.ctrlKey && !e.altKey && e.code === "KeyF") return true;
+  // F12를 xterm이 PTY로 흘려보내지 않게 막는다.
+  if (e.key === "F12") return true;
   return false;
 }
 
@@ -1108,6 +1403,16 @@ function handleShortcut(e: KeyboardEvent): boolean {
     void pasteToActive();
     return true;
   }
+  if (e.ctrlKey && !e.altKey && e.code === "KeyF") {
+    e.preventDefault();
+    openFind();
+    return true;
+  }
+  if (e.key === "F12") {
+    e.preventDefault();
+    void invoke("toggle_devtools");
+    return true;
+  }
   if (e.altKey && e.shiftKey && !e.ctrlKey) {
     if (e.key === "ArrowLeft") { e.preventDefault(); resizeActiveDivider(-0.03); return true; }
     if (e.key === "ArrowRight") { e.preventDefault(); resizeActiveDivider(+0.03); return true; }
@@ -1119,8 +1424,19 @@ function handleShortcut(e: KeyboardEvent): boolean {
   return false;
 }
 
-// Run in capture phase so we beat xterm's own handlers
-document.addEventListener("keydown", (e) => { handleShortcut(e); }, { capture: true });
+// Run in capture phase so we beat xterm's own handlers.
+// 단, IME 조합 중에는 손대지 않는다: 조합 중에도 e.code는 물리 키 그대로라
+// 단축키로 오인해 preventDefault()를 부르면 한글 조합이 깨진다.
+document.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  // 진짜 입력 필드(find bar, 세션 피커 검색창 등)에 포커스가 있으면 손대지 않는다.
+  // 안 그러면 Ctrl+V가 입력창이 아니라 PTY로 가버린다.
+  // xterm의 숨은 textarea는 예외 — 그건 터미널 입력이므로 단축키가 적용돼야 한다.
+  const t = e.target as HTMLElement | null;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")
+        && !t.classList.contains("xterm-helper-textarea")) return;
+  handleShortcut(e);
+}, { capture: true });
 
 // ---------- Tab DnD (reorder within tab bar + drag-out for detach/merge) ----------
 let dragSrcTabEl: HTMLElement | null = null;
@@ -1305,6 +1621,182 @@ listen<AddTabPayload>("add-tab", (event) => {
   void addTab(event.payload);
 }, scoped);
 
+// ---------- Restore sessions open at last exit ----------
+interface OpenSessionEntry {
+  session_id: string;
+  cwd: string | null;
+  args: string[];
+  env: Record<string, string>;
+  title: string;
+  account_name: string | null;
+}
+
+if (myLabel === "main") {
+  void (async () => {
+    let entries: OpenSessionEntry[] = [];
+    try { entries = await invoke<OpenSessionEntry[]>("take_restore_sessions"); } catch {}
+    for (const e of entries) {
+      await addTab({
+        terminal_id: uid(),
+        title: e.title || "claude",
+        ssh_args: [...e.args, "--resume", e.session_id],
+        cwd: e.cwd,
+        env: e.env,
+        account_name: e.account_name,
+      });
+    }
+  })();
+}
+
+// ---------- Session name sync / focus open session ----------
+// Renaming from the sidebar or from a tab broadcasts the same event, so every
+// window updates its tabs and the sidebar updates its row.
+listen<{ session_id: string; title: string }>("session-title-changed", (ev) => {
+  const { session_id, title } = ev.payload;
+  for (const tab of tabs.values()) {
+    for (const p of tab.panes) {
+      if (p.sessionId === session_id) setPaneTitle(tab, p, titleWithName(p.baseTitle, title), title ? "manual" : "none");
+    }
+  }
+  updateWindowTitle();
+});
+
+// Unnamed sessions follow Claude's own title (the main window only sends these
+// for sessions without a user-given name).
+listen<{ session_id: string; title: string }>("session-auto-title", (ev) => {
+  const { session_id, title } = ev.payload;
+  for (const tab of tabs.values()) {
+    for (const p of tab.panes) {
+      if (p.sessionId === session_id) setPaneTitle(tab, p, titleWithName(p.baseTitle, title), "auto");
+    }
+  }
+  updateWindowTitle();
+});
+
+// The session was deleted from the sidebar; the backend already stopped it.
+listen<string[]>("session-tabs-closed", (ev) => {
+  for (const id of ev.payload) if (findPane(id)) void closePane(id);
+});
+
+listen<{ session_id: string }>("focus-session", async (ev) => {
+  for (const tab of tabs.values()) {
+    const pane = tab.panes.find(p => p.sessionId === ev.payload.session_id && !p.exited);
+    if (!pane) continue;
+    tab.focusedPaneId = pane.id;
+    setActiveTab(tab.id);
+    applyFocusStyles(tab);
+    pane.term.focus();
+    const win = getCurrentWindow();
+    try { await win.unminimize(); await win.show(); await win.setFocus(); } catch {}
+    return;
+  }
+});
+
+function promptText(message: string, defaultValue: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "dialog-overlay";
+    overlay.innerHTML = `
+      <div class="dialog-box">
+        <div class="dialog-message"></div>
+        <input class="dialog-input" type="text" />
+        <div class="dialog-footer">
+          <button class="dialog-btn dialog-btn-cancel">취소</button>
+          <button class="dialog-btn dialog-btn-ok">확인</button>
+        </div>
+      </div>`;
+    (overlay.querySelector(".dialog-message") as HTMLElement).textContent = message;
+    const input = overlay.querySelector(".dialog-input") as HTMLInputElement;
+    input.value = defaultValue;
+    document.body.appendChild(overlay);
+    const close = (v: string | null) => { overlay.remove(); resolve(v); };
+    overlay.querySelector(".dialog-btn-ok")!.addEventListener("click", () => close(input.value));
+    overlay.querySelector(".dialog-btn-cancel")!.addEventListener("click", () => close(null));
+    overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(null); });
+    input.addEventListener("keydown", (e) => {
+      // 한글 조합 중 Enter는 조합 확정용이라 제출하지 않는다.
+      if (e.isComposing) return;
+      if (e.key === "Enter") close(input.value);
+      else if (e.key === "Escape") close(null);
+    });
+    setTimeout(() => { input.focus(); input.select(); }, 0);
+  });
+}
+
+// Cancel is focused, so a stray Enter never deletes.
+function confirmDanger(message: string, okLabel: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "dialog-overlay";
+    overlay.innerHTML = `
+      <div class="dialog-box">
+        <div class="dialog-message"></div>
+        <div class="dialog-footer">
+          <button class="dialog-btn dialog-btn-cancel">취소</button>
+          <button class="dialog-btn dialog-btn-ok dialog-btn-danger"></button>
+        </div>
+      </div>`;
+    (overlay.querySelector(".dialog-message") as HTMLElement).textContent = message;
+    (overlay.querySelector(".dialog-btn-ok") as HTMLElement).textContent = okLabel;
+    document.body.appendChild(overlay);
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(false); };
+    const close = (v: boolean) => { document.removeEventListener("keydown", onKey); overlay.remove(); resolve(v); };
+    overlay.querySelector(".dialog-btn-ok")!.addEventListener("click", () => close(true));
+    overlay.querySelector(".dialog-btn-cancel")!.addEventListener("click", () => close(false));
+    overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(false); });
+    document.addEventListener("keydown", onKey);
+    setTimeout(() => (overlay.querySelector(".dialog-btn-cancel") as HTMLElement).focus(), 0);
+  });
+}
+
+async function deleteSessionFromPane(pane: Pane) {
+  const sid = pane.sessionId;
+  if (!sid) return;
+  const project = pane.baseTitle.split(":")[0];
+  const name = pane.baseTitle.startsWith(project + ":") ? pane.baseTitle.slice(project.length + 1) : pane.baseTitle;
+  const ok = await confirmDanger(`"${name}" 세션을 삭제할까요?\n열려 있는 탭도 함께 닫힙니다.`, "삭제");
+  if (!ok) { pane.term.focus(); return; }
+  try {
+    await invoke("delete_session_by_id", { sessionId: sid });
+  } catch (e) {
+    pane.term.writeln(`\x1b[1;31m세션 삭제 실패: ${e}\x1b[0m`);
+  }
+}
+
+// Sessions that haven't had a message yet have nothing to delete: offer only
+// closing the tab for those.
+async function sessionHasFile(sid: string): Promise<boolean> {
+  try {
+    const live = await invoke<{ session_id: string; has_jsonl: boolean }[]>("get_open_sessions");
+    return live.find((l) => l.session_id === sid)?.has_jsonl ?? true;
+  } catch { return true; }
+}
+
+async function renameSessionFromPane(pane: Pane) {
+  const sid = pane.sessionId;
+  if (!sid) return;
+  const project = pane.baseTitle.split(":")[0];
+  const current = pane.baseTitle.startsWith(project + ":") ? pane.baseTitle.slice(project.length + 1) : "";
+  const title = await promptText("세션 이름 (비우면 삭제):", current);
+  if (title === null) { pane.term.focus(); return; }
+  try {
+    await invoke("set_session_title", { sessionId: sid, title: title.trim() });
+    await emit("session-title-changed", { session_id: sid, title: title.trim() });
+  } catch (e) {
+    console.error("rename failed", e);
+  }
+  pane.term.focus();
+}
+
+tabsEl.addEventListener("dblclick", (e) => {
+  const tabEl = (e.target as HTMLElement).closest(".tab") as HTMLElement | null;
+  if (!tabEl || (e.target as HTMLElement).closest(".tab-close")) return;
+  const tab = tabs.get(tabEl.dataset.tabId!);
+  if (!tab) return;
+  const pane = tab.panes.find(p => p.id === tab.focusedPaneId) ?? tab.panes[0];
+  if (pane) void renameSessionFromPane(pane);
+});
+
 // ---------- Context menus ----------
 interface MenuItem { label: string; action: () => void; danger?: boolean; }
 
@@ -1351,7 +1843,7 @@ function showContextMenu(x: number, y: number, items: MenuItem[]) {
 }
 
 // Tab button right-click menu
-tabsEl.addEventListener("contextmenu", (e) => {
+tabsEl.addEventListener("contextmenu", async (e) => {
   const tabEl = (e.target as HTMLElement).closest(".tab") as HTMLElement | null;
   if (!tabEl) return;
   e.preventDefault();
@@ -1361,6 +1853,10 @@ tabsEl.addEventListener("contextmenu", (e) => {
   if (!tab) return;
   const ap = tab.panes.find(p => p.id === tab.focusedPaneId) ?? tab.panes[0];
   const items: MenuItem[] = [];
+  if (ap && ap.sessionId) {
+    items.push({ label: "이름 변경", action: () => void renameSessionFromPane(ap) });
+    items.push({ label: "-", action: () => {} });
+  }
   if (ap && ap.sshArgs.length > 0) {
     items.push({ label: "같은 창에 탭 복제", action: () => void duplicateFromPane(ap, false) });
     items.push({ label: "새 창에 탭 복제", action: () => void duplicateFromPane(ap, true) });
@@ -1372,11 +1868,14 @@ tabsEl.addEventListener("contextmenu", (e) => {
   items.push({ label: tab.broadcast ? "브로드캐스트 OFF" : "브로드캐스트 ON", action: () => { setActiveTab(tabId); toggleBroadcastActive(); } });
   items.push({ label: "-", action: () => {} });
   items.push({ label: "탭 닫기", action: () => void closeTab(tabId), danger: true });
+  if (ap && ap.sessionId && await sessionHasFile(ap.sessionId)) {
+    items.push({ label: "세션 삭제…", action: () => void deleteSessionFromPane(ap), danger: true });
+  }
   showContextMenu(e.clientX, e.clientY, items);
 });
 
 // Pane header right-click menu
-termsEl.addEventListener("contextmenu", (e) => {
+termsEl.addEventListener("contextmenu", async (e) => {
   const header = (e.target as HTMLElement).closest(".pane-header") as HTMLElement | null;
   const xtermArea = (e.target as HTMLElement).closest(".pane-xterm") as HTMLElement | null;
   const paneEl = (header ?? xtermArea)?.closest(".term-pane") as HTMLElement | null;
@@ -1408,6 +1907,9 @@ termsEl.addEventListener("contextmenu", (e) => {
   items.push({ label: tab.zoomedPaneId === paneId ? "전체화면 해제" : "전체화면", action: () => toggleZoomForPane(tab, paneId) });
   items.push({ label: "-", action: () => {} });
   items.push({ label: "pane 닫기", action: () => void closePane(paneId), danger: true });
+  if (pane.sessionId && await sessionHasFile(pane.sessionId)) {
+    items.push({ label: "세션 삭제…", action: () => void deleteSessionFromPane(pane), danger: true });
+  }
   showContextMenu(e.clientX, e.clientY, items);
 });
 
@@ -1808,7 +2310,9 @@ getCurrentWindow().onCloseRequested(async (event) => {
   for (const tab of tabs.values()) for (const p of tab.panes) ids.push(p.id);
   tabs.clear();
   const hideOverlay = showClosingOverlay();
-  try { await invoke("pty_kill_many", { terminalIds: ids }); } catch {}
+  // Closing the main window quits the app: keep its sessions for restore.
+  // Closing a secondary window is a deliberate close, so forget them.
+  try { await invoke("pty_kill_many", { terminalIds: ids, forget: myLabel !== "main" }); } catch {}
   hideOverlay();
   await getCurrentWindow().destroy();
 });

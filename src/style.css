@@ -2938,3 +2938,42 @@ body.statusbar-hidden .terminal-status-bar { display: none; }
   color: var(--fg-dim);
   font-family: monospace;
 }
+
+.settings-version {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+  margin-left: 6px;
+}
+
+/* 탭으로 열려 있는 세션: 제목 앞 >_ 아이콘. 지금 보고 있는 탭의 세션: hover보다 한 단계 진한 배경 */
+.session-open-icon { display: none; }
+.tree-session.is-open .session-open-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.session-open-icon svg { width: 12px; height: 12px; }
+.tree-session.is-active,
+.tree-session.is-active:hover { background: var(--bg-4, var(--bg-hover)); }
+
+/* 설정 제목 옆 업데이트 확인 버튼 */
+.settings-update-btn { margin-left: 10px; vertical-align: middle; }
+
+/* 사이드바 통계 줄: 새 버전이 있을 때만 나오는 설치 링크 */
+.stats-update {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+}
+.stats-update:hover { text-decoration: underline; }
+
+/* 첫 메시지 전이라 아직 파일이 없는 새 세션의 임시 행 */
+.tree-session.is-pending .session-title { color: var(--text-secondary); }
+
+/* 삭제처럼 되돌릴 수 없는 확인 버튼 */
+.dialog-btn-ok.dialog-btn-danger { background: var(--red); color: #fff; }
+.dialog-btn-ok.dialog-btn-danger:hover { background: color-mix(in srgb, var(--red) 85%, black); }

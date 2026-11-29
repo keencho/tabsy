@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emit } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { open, save, ask } from "@tauri-apps/plugin-dialog";
+import { check, type Update } from "@tauri-apps/plugin-updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { open as openExternal } from "@tauri-apps/plugin-shell";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getVersion } from "@tauri-apps/api/app";
 import {
   THEMES,
   THEME_GROUPS,
@@ -60,6 +63,11 @@ interface SessionInfo {
   labels: string[];
   custom_title: string;
   account_name?: string;
+  is_oneshot?: boolean;
+  ai_title?: string;
+  // Placeholder for an open session whose first message hasn't been sent yet
+  // (claude only writes the jsonl then). Display only; nothing on disk.
+  is_pending?: boolean;
 }
 
 interface Account {
@@ -186,6 +194,115 @@ let filterSessionLabel: string | null = null;
 let filtersPanelOpen = false;
 let globalSkipPermissions = true;
 let globalNewWindow = false;
+let showOneshot = false;
+let appVersion = "";
+// Sessions running in some tab (any window), and the one in the focused tab.
+let openSessionIds = new Set<string>();
+let activeSessionId: string | null = null;
+let openSessionsRecheck: number | undefined;
+
+interface LiveSession {
+  session_id: string;
+  has_jsonl: boolean;
+  cwd: string | null;
+  account_name: string | null;
+  custom_title: string;
+  started_at: string;
+}
+
+let pendingSessions: SessionInfo[] = [];
+
+function normPath(p: string): string {
+  return p.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
+// Same project folder the session will land in once it has a jsonl: reuse a
+// listed session's folder for that path, else claude's own encoding.
+function projectFolderFor(cwd: string): string {
+  const n = normPath(cwd);
+  const hit = allSessions.find((s) => normPath(s.project_path) === n);
+  return hit ? hit.project_folder : cwd.replace(/[^a-zA-Z0-9]/g, "-");
+}
+
+function toPendingSession(l: LiveSession): SessionInfo {
+  const cwd = l.cwd || "";
+  const now = l.started_at || new Date().toISOString();
+  return {
+    session_id: l.session_id,
+    first_prompt: "",
+    summary: "",
+    message_count: 0,
+    created: now,
+    modified: now,
+    git_branch: "",
+    project_path: cwd,
+    project_folder: projectFolderFor(cwd),
+    labels: [],
+    custom_title: l.custom_title || "",
+    account_name: l.account_name || DEFAULT_ACCOUNT_NAME,
+    is_pending: true,
+  };
+}
+
+async function refreshOpenSessions() {
+  let live: LiveSession[] = [];
+  try { live = await invoke<LiveSession[]>("get_open_sessions"); } catch { return; }
+  openSessionIds = new Set(live.map((l) => l.session_id));
+  // A tab may have just opened: resend names so it gets the title + tooltip.
+  lastAutoTitle.clear();
+  for (const l of live) {
+    const s = allSessions.find((x) => x.session_id === l.session_id);
+    if (s && s.custom_title) void emit("session-title-changed", { session_id: s.session_id, title: s.custom_title });
+  }
+  const known = new Set(allSessions.map((s) => s.session_id));
+  // A new session shows up in the list once its first message creates the
+  // jsonl; keep checking until every open session is listed.
+  if (live.some((l) => l.has_jsonl && !known.has(l.session_id))) await loadSessions();
+  const listed = new Set(allSessions.map((s) => s.session_id));
+  pendingSessions = live.filter((l) => l.cwd && !listed.has(l.session_id)).map(toPendingSession);
+  renderTree();
+  void syncAutoTitles();
+  window.clearTimeout(openSessionsRecheck);
+  if (live.some((l) => !l.has_jsonl)) {
+    openSessionsRecheck = window.setTimeout(() => void refreshOpenSessions(), 3000);
+  }
+}
+
+// Tabs without a name of their own follow Claude's ai-title, which changes as
+// the conversation goes; check the open sessions periodically.
+const lastAutoTitle = new Map<string, string>();
+
+async function syncAutoTitles() {
+  const unnamed = [...openSessionIds].filter((id) => {
+    const s = allSessions.find((x) => x.session_id === id);
+    return !s || !s.custom_title;
+  });
+  if (unnamed.length === 0) return;
+  let titles: Record<string, string> = {};
+  try { titles = await invoke<Record<string, string>>("get_ai_titles", { sessionIds: unnamed }); } catch { return; }
+  let changed = false;
+  for (const [sid, title] of Object.entries(titles)) {
+    if (lastAutoTitle.get(sid) === title) continue;
+    lastAutoTitle.set(sid, title);
+    const s = allSessions.find((x) => x.session_id === sid);
+    if (s && s.custom_title) continue;
+    if (s && s.ai_title !== title) { s.ai_title = title; changed = true; }
+    await emit("session-auto-title", { session_id: sid, title });
+  }
+  if (changed) renderTree();
+}
+
+function markActiveSessionRow() {
+  document.querySelectorAll(".tree-session.is-active").forEach((el) => el.classList.remove("is-active"));
+  if (!activeSessionId) return;
+  document.querySelector(`.tree-session[data-session-id="${CSS.escape(activeSessionId)}"]`)?.classList.add("is-active");
+}
+
+// `claude -p` / SDK sessions are hidden unless the toggle is on.
+function visibleSessions(): SessionInfo[] {
+  const base = showOneshot ? allSessions : allSessions.filter((s) => !s.is_oneshot);
+  return pendingSessions.length ? [...base, ...pendingSessions] : base;
+}
 
 // --- Sidebar layout prefs (localStorage) ---
 
@@ -414,6 +531,63 @@ function renderUsageStatus(_report: UsageReport | null) {
   el.innerHTML = html;
 }
 
+// Installing restarts the app and kills every open claude PTY, so always ask first.
+// Stop the tabs running these sessions before their files are deleted.
+async function closeTabsOfSessions(sessionIds: string[]) {
+  if (!sessionIds.some((id) => openSessionIds.has(id))) return;
+  try {
+    await invoke("close_session_tabs", { sessionIds });
+    // Give the killed claude a moment to let go of its jsonl.
+    await new Promise((r) => setTimeout(r, 300));
+  } catch {}
+}
+
+// Update found but not installed yet: shown as a link in the sidebar stats line.
+let pendingUpdate: Update | null = null;
+let installingUpdate = false;
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+// startup: ask right away (nobody is mid-work yet)
+// background: every 6h while running; never pops a dialog, only the stats link
+// manual: the settings button; also says so when already up to date
+async function checkForUpdate(mode: "startup" | "background" | "manual") {
+  let update: Update | null = null;
+  try {
+    update = await check();
+  } catch (e) {
+    console.warn("update check failed", e);
+    if (mode === "manual") await customAlert("업데이트 확인 실패: " + e);
+    return;
+  }
+  pendingUpdate = update;
+  renderStats();
+  if (!update) {
+    if (mode === "manual") await customAlert(`최신 버전입니다 (v${appVersion}).`);
+    return;
+  }
+  if (mode !== "background") await installPendingUpdate();
+}
+
+// The restart kills every open claude, so always ask. Session restore (if on)
+// reopens them after the restart.
+async function installPendingUpdate() {
+  const update = pendingUpdate;
+  if (!update || installingUpdate) return;
+  const ok = await ask(
+    `새 버전 ${update.version} 이 있습니다 (현재 ${update.currentVersion}).\n\n지금 설치하면 앱이 재시작됩니다. 열려 있던 세션은 재시작 후 다시 열립니다(설정 > 세션 복원이 켜져 있을 때).`,
+    { title: "업데이트", okLabel: "설치", cancelLabel: "나중에" },
+  );
+  if (!ok) return;
+  installingUpdate = true;
+  try {
+    await update.downloadAndInstall();
+    await relaunch();
+  } catch (e) {
+    installingUpdate = false;
+    await customAlert("업데이트 설치 실패: " + e);
+  }
+}
+
 async function refreshUsage() {
   try {
     const report = await invoke<UsageReport>("get_usage_report");
@@ -609,7 +783,7 @@ function getProjectDisplayName(folder: string, path: string): string {
 
 function getProjects(): { folder: string; path: string }[] {
   const map = new Map<string, string>();
-  for (const s of allSessions) {
+  for (const s of visibleSessions()) {
     if (!map.has(s.project_folder)) map.set(s.project_folder, s.project_path);
   }
   return Array.from(map.entries())
@@ -635,7 +809,7 @@ function getFoldersForProjectLabel(label: string): Set<string> {
 
 function getFilteredSessions(): SessionInfo[] {
   const q = searchQuery.toLowerCase();
-  return allSessions.filter((s) => {
+  return visibleSessions().filter((s) => {
     const projLabel = getProjectLabel(s.project_folder).toLowerCase();
     const matchesSearch =
       !q ||
@@ -643,6 +817,7 @@ function getFilteredSessions(): SessionInfo[] {
       s.summary.toLowerCase().includes(q) ||
       s.labels.some((l) => l.toLowerCase().includes(q)) ||
       s.custom_title.toLowerCase().includes(q) ||
+      (s.ai_title || "").toLowerCase().includes(q) ||
       s.project_path.toLowerCase().includes(q) ||
       s.git_branch.toLowerCase().includes(q) ||
       projLabel.includes(q);
@@ -665,7 +840,7 @@ function getFilteredSessions(): SessionInfo[] {
 
 function getProjectLabelGroups(): { label: string; projectCount: number; sessionCount: number }[] {
   const map = new Map<string, { folders: Set<string>; sessionCount: number }>();
-  for (const s of allSessions) {
+  for (const s of visibleSessions()) {
     const label = getProjectLabel(s.project_folder);
     if (!label) continue;
     let entry = map.get(label);
@@ -686,7 +861,7 @@ function getProjectLabelGroups(): { label: string; projectCount: number; session
 }
 
 function getSessionLabelsForChips(): { name: string; count: number }[] {
-  const filtered = allSessions.filter((s) => {
+  const filtered = visibleSessions().filter((s) => {
     if (filterProjectLabel !== null) {
       const folders = getFoldersForProjectLabel(filterProjectLabel);
       return folders.has(s.project_folder);
@@ -714,7 +889,7 @@ function buildTabTitle(sessionId: string | null, projectPath: string, projectFol
   if (sessionId) {
     const s = allSessions.find((x) => x.session_id === sessionId);
     if (s) {
-      const t = s.custom_title || s.labels[0] || s.first_prompt?.slice(0, 40) || "";
+      const t = s.custom_title || s.ai_title || s.labels[0] || s.first_prompt?.slice(0, 40) || "";
       if (projectName && t) return `${projectName}:${t}`;
       if (projectName) return projectName;
       if (t) return t;
@@ -772,7 +947,8 @@ function customConfirm(message: string, title?: string, danger = false): Promise
       if (e.key === "Escape") { close(false); document.removeEventListener("keydown", esc); }
     };
     document.addEventListener("keydown", esc);
-    (overlay.querySelector(".dialog-btn-ok") as HTMLElement).focus();
+    // Dangerous confirms (delete) focus Cancel so a stray Enter does nothing.
+    (overlay.querySelector(danger ? ".dialog-btn-cancel" : ".dialog-btn-ok") as HTMLElement).focus();
   });
 }
 
@@ -913,6 +1089,16 @@ async function resumeSession(
   model?: string,
   account?: string,
 ) {
+  // Plain resume of a session that's already open: jump to its tab.
+  if (!newWindow && model === undefined && account === undefined) {
+    try {
+      const live = await invoke<LiveSession[]>("get_open_sessions");
+      if (live.some((l) => l.session_id === sessionId)) {
+        await emit("focus-session", { session_id: sessionId });
+        return;
+      }
+    } catch {}
+  }
   const title = buildTabTitle(sessionId, projectPath, projectFolder);
   hideWelcome();
   // If caller didn't pin an account, resolve from explicit/label/info mappings
@@ -1021,7 +1207,8 @@ async function openClaudeHere(newWindow: boolean, account?: string) {
 }
 
 async function editSessionTitle(sessionId: string) {
-  const s = allSessions.find((x) => x.session_id === sessionId);
+  const s = allSessions.find((x) => x.session_id === sessionId)
+    ?? pendingSessions.find((x) => x.session_id === sessionId);
   const current = s?.custom_title || "";
   const title = await customPrompt("커스텀 제목 (비우면 삭제):", current);
   if (title === null) return;
@@ -1029,6 +1216,8 @@ async function editSessionTitle(sessionId: string) {
     await invoke("set_session_title", { sessionId, title });
     if (s) s.custom_title = title;
     renderTree();
+    // Tabs running this session (any window) follow the new name.
+    await emit("session-title-changed", { session_id: sessionId, title });
   } catch (e) {
     await customAlert("제목 저장 실패: " + e);
   }
@@ -1109,6 +1298,7 @@ async function deleteGroupSessions(label: string) {
   if (!ok) return;
   try {
     for (const f of folders) {
+      await closeTabsOfSessions(allSessions.filter((x) => x.project_folder === f).map((x) => x.session_id));
       await invoke("delete_project_sessions", { projectFolder: f, accountName: null });
       delete projectLabels[f];
     }
@@ -1126,9 +1316,11 @@ async function deleteSession(sessionId: string, projectFolder: string) {
   deleteInProgress = true;
   try {
     const s = allSessions.find((x) => x.session_id === sessionId);
-    const desc = s?.custom_title || s?.labels[0] || s?.first_prompt?.slice(0, 40) || sessionId;
-    const ok = await customConfirm(`"${desc}" 세션을 삭제할까요?`, "세션 삭제", true);
+    const desc = s?.custom_title || s?.ai_title || s?.labels[0] || s?.first_prompt?.slice(0, 40) || sessionId;
+    const openNote = openSessionIds.has(sessionId) ? "\n열려 있는 탭도 함께 닫힙니다." : "";
+    const ok = await customConfirm(`"${desc}" 세션을 삭제할까요?${openNote}`, "세션 삭제", true);
     if (!ok) return;
+    await closeTabsOfSessions([sessionId]);
     await invoke("delete_session", { sessionId, projectFolder, accountName: s?.account_name ?? null });
     allSessions = allSessions.filter((x) => x.session_id !== sessionId);
     renderChips();
@@ -1151,6 +1343,7 @@ async function deleteProjectSessions(folder: string, path: string) {
   );
   if (!ok) return;
   try {
+    await closeTabsOfSessions(allSessions.filter((x) => x.project_folder === folder).map((x) => x.session_id));
     await invoke("delete_project_sessions", { projectFolder: folder, accountName: null });
     allSessions = allSessions.filter((s) => s.project_folder !== folder);
     delete projectLabels[folder];
@@ -1164,7 +1357,10 @@ async function deleteProjectSessions(folder: string, path: string) {
 // --- Render ---
 
 function renderSessionRow(s: SessionInfo, showPathHint = false): string {
-  const title = s.custom_title || s.first_prompt?.trim() || "(내용 없음)";
+  const title = s.custom_title || s.ai_title || s.first_prompt?.trim() || (s.is_pending ? "새 세션 (대화 전)" : "(내용 없음)");
+  const titleTip = s.custom_title
+    ? ` title="직접 붙인 이름"`
+    : s.ai_title ? ` title="자동 제목 (Claude가 붙임)"` : "";
   const labels = s.labels
     .slice(0, 3)
     .map((l) => `<span class="session-label">${escapeHtml(l)}</span>`)
@@ -1192,8 +1388,8 @@ function renderSessionRow(s: SessionInfo, showPathHint = false): string {
   }
 
   return `
-    <div class="tree-session ${isFav ? "is-favorite" : ""}" data-session-id="${s.session_id}" data-project-folder="${escapeHtml(s.project_folder)}" data-project-path="${escapeHtml(s.project_path)}" data-account-name="${escapeHtml(s.account_name || "")}">
-      <div class="session-title">${favIcon}${escapeHtml(title)}</div>
+    <div class="tree-session ${isFav ? "is-favorite" : ""} ${s.is_pending ? "is-pending" : ""} ${openSessionIds.has(s.session_id) ? "is-open" : ""} ${activeSessionId === s.session_id ? "is-active" : ""}" data-session-id="${s.session_id}" data-project-folder="${escapeHtml(s.project_folder)}" data-project-path="${escapeHtml(s.project_path)}" data-account-name="${escapeHtml(s.account_name || "")}">
+      <div class="session-title"${titleTip}>${favIcon}<span class="session-open-icon" title="터미널에서 열려 있음">${ICONS.terminal}</span>${escapeHtml(title)}</div>
       <div class="session-meta">
         ${pathHint}
         ${accountBadge}
@@ -1209,7 +1405,12 @@ function renderStats() {
   const el = document.getElementById("stats");
   if (!el) return;
   const filtered = getFilteredSessions();
-  el.textContent = `전체 ${allSessions.length} · 표시 ${filtered.length}`;
+  const base = `전체 ${allSessions.length} · 표시 ${filtered.length}` + (appVersion ? ` · v${appVersion}` : "");
+  if (pendingUpdate) {
+    el.innerHTML = `${escapeHtml(base)} · <button class="stats-update" title="눌러서 설치">v${escapeHtml(pendingUpdate.version)} 업데이트</button>`;
+  } else {
+    el.textContent = base;
+  }
 }
 
 function renderChips() {
@@ -1376,6 +1577,7 @@ async function openSettings() {
   const currentThemeName: string = (await invoke<string | null>("get_terminal_theme")) ?? DEFAULT_THEME;
   const currentLogDir: string = await invoke<string>("get_log_dir");
   const currentVerbose: boolean = await invoke<boolean>("get_claude_verbose");
+  const currentRestore: boolean = await invoke<boolean>("get_restore_sessions");
   const metaPaths = await invoke<{ claude_dir: string; session_labels: string; project_labels: string; session_titles: string }>("get_metadata_paths");
 
   const overlay = document.createElement("div");
@@ -1420,13 +1622,14 @@ async function openSettings() {
   overlay.innerHTML = `
     <div class="modal modal-settings">
       <header class="settings-header">
-        <div class="settings-title">설정</div>
+        <div class="settings-title">설정${appVersion ? ` <span class="settings-version">v${appVersion}</span>` : ""}<button class="btn-secondary-sm settings-update-btn" id="settings-check-update">업데이트 확인</button></div>
         <button class="settings-close" title="닫기">${ICONS.close}</button>
       </header>
       <div class="settings-body">
         <aside class="settings-nav">
           <button class="settings-nav-item active" data-section="usage">사용량</button>
           <button class="settings-nav-item" data-section="accounts">계정</button>
+          <button class="settings-nav-item" data-section="session">세션</button>
           <button class="settings-nav-item" data-section="theme">테마</button>
           <button class="settings-nav-item" data-section="layout">외관</button>
           <button class="settings-nav-item" data-section="log">로그</button>
@@ -1457,6 +1660,15 @@ async function openSettings() {
             <div class="settings-btn-row">
               <button class="btn-secondary-sm" id="add-label-mapping-btn">${ICONS.plus}<span>매핑 추가</span></button>
             </div>
+          </section>
+          <section class="settings-panel" data-section="session" hidden>
+            <div class="settings-panel-title">세션</div>
+            <label class="settings-toggle-row">
+              <input type="checkbox" id="settings-restore-sessions" ${currentRestore ? "checked" : ""}>
+              <span class="toggle-mini-track"><span class="toggle-mini-thumb"></span></span>
+              <span class="settings-toggle-text">시작할 때 마지막에 열려 있던 세션 다시 열기</span>
+            </label>
+            <div class="settings-panel-hint">앱 종료, 비정상 종료, Windows 업데이트 재부팅 후에도 복원됩니다. 직접 닫은 탭과 따로 띄운 창에서 닫은 세션은 제외됩니다. 메시지를 한 번도 보내지 않은 새 세션은 복원되지 않습니다.</div>
           </section>
           <section class="settings-panel" data-section="theme" hidden>
             <div class="settings-panel-title">터미널 테마</div>
@@ -1584,6 +1796,18 @@ async function openSettings() {
       const n = await invoke<number>("clear_logs");
       await customAlert(`${n}개 로그 파일을 삭제했습니다.`);
     } catch (err) { await customAlert("로그 삭제 실패: " + err); }
+  });
+  overlay.querySelector("#settings-check-update")!.addEventListener("click", async (e) => {
+    const btn = e.currentTarget as HTMLButtonElement;
+    btn.disabled = true;
+    btn.textContent = "확인 중…";
+    try { await checkForUpdate("manual"); }
+    finally { btn.disabled = false; btn.textContent = "업데이트 확인"; }
+  });
+  overlay.querySelector("#settings-restore-sessions")!.addEventListener("change", async (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    try { await invoke("set_restore_sessions", { value: checked }); }
+    catch (err) { await customAlert("설정 실패: " + err); }
   });
   overlay.querySelector("#settings-claude-verbose")!.addEventListener("change", async (e) => {
     const checked = (e.target as HTMLInputElement).checked;
@@ -1904,6 +2128,11 @@ function renderShell() {
               <span class="toggle-mini-track"><span class="toggle-mini-thumb"></span></span>
               <span class="toggle-label-text">권한 무시</span>
             </label>
+            <label class="toggle-global-nw" title="claude -p / SDK 로 생긴 일회성 세션 표시">
+              <input type="checkbox" id="global-oneshot" ${showOneshot ? "checked" : ""} />
+              <span class="toggle-mini-track"><span class="toggle-mini-thumb"></span></span>
+              <span class="toggle-label-text">일회성</span>
+            </label>
             <label class="toggle-global-nw" title="기본적으로 새 창에서 열기">
               <input type="checkbox" id="global-newwin" />
               <span class="toggle-mini-track"><span class="toggle-mini-thumb"></span></span>
@@ -1964,6 +2193,12 @@ function renderShell() {
   (document.getElementById("global-skip") as HTMLInputElement).addEventListener("change", async (e) => {
     globalSkipPermissions = (e.target as HTMLInputElement).checked;
     try { await invoke("set_skip_permissions", { value: globalSkipPermissions }); } catch {}
+  });
+  (document.getElementById("global-oneshot") as HTMLInputElement).addEventListener("change", async (e) => {
+    showOneshot = (e.target as HTMLInputElement).checked;
+    renderTree();
+    if (filtersPanelOpen) renderChips();
+    try { await invoke("set_show_oneshot", { value: showOneshot }); } catch {}
   });
   (document.getElementById("global-newwin") as HTMLInputElement).addEventListener("change", (e) => {
     globalNewWindow = (e.target as HTMLInputElement).checked;
@@ -2032,6 +2267,15 @@ function renderShell() {
       const folder = sessionEl.dataset.projectFolder!;
       const path = sessionEl.dataset.projectPath!;
       const isFav = favoriteSessions.has(sid);
+      if (pendingSessions.some((x) => x.session_id === sid)) {
+        showContextMenu(e.clientX, e.clientY, [
+          { label: "탭으로 이동", icon: ICONS.terminal, action: () => void emit("focus-session", { session_id: sid }) },
+          { label: "제목 편집", icon: ICONS.edit, action: () => void editSessionTitle(sid) },
+          { label: "-", action: () => {} },
+          { label: "탭 닫기", icon: ICONS.close, action: () => void invoke("close_session_tabs", { sessionIds: [sid] }), danger: true },
+        ]);
+        return;
+      }
       const s = allSessions.find((x) => x.session_id === sid);
       const resolvedAcc = resolveSessionAccountName(s);
       const accLabel = (() => {
@@ -2132,6 +2376,8 @@ if (!IS_TERMINAL_WINDOW) {
     } catch {}
     // Load saved global toggles before rendering so the checkbox reflects state.
     try { globalSkipPermissions = await invoke<boolean>("get_skip_permissions"); } catch {}
+    try { showOneshot = await invoke<boolean>("get_show_oneshot"); } catch {}
+    try { appVersion = await getVersion(); } catch {}
     try {
       const favs = await invoke<string[]>("get_favorite_sessions");
       favoriteSessions = new Set(favs);
@@ -2151,6 +2397,11 @@ if (!IS_TERMINAL_WINDOW) {
     // Load terminal module AFTER the DOM is ready so it can mount into
     // #tabs / #terminals created by renderShell.
     await import("./terminal");
+    void checkForUpdate("startup");
+    window.setInterval(() => void checkForUpdate("background"), UPDATE_CHECK_INTERVAL_MS);
+    document.getElementById("stats")?.addEventListener("click", (e) => {
+      if ((e.target as HTMLElement).closest(".stats-update")) void installPendingUpdate();
+    });
     // Kick off usage: initial snapshot + live listener.
     void refreshUsage();
     listen<UsageReport>("usage-update", (event) => {
@@ -2179,5 +2430,48 @@ if (!IS_TERMINAL_WINDOW) {
     });
     // Cross-window toggle: a term-* window pressed Ctrl+Shift+B — flip + broadcast.
     listen("statusbar-toggle-request", () => setStatusBarVisible(!statusBarVisible));
+    listen("open-sessions-changed", () => void refreshOpenSessions());
+    // Deleted from a tab (any window): drop the row here.
+    listen<string>("session-deleted", (event) => {
+      const sid = event.payload;
+      allSessions = allSessions.filter((x) => x.session_id !== sid);
+      pendingSessions = pendingSessions.filter((x) => x.session_id !== sid);
+      renderChips();
+      renderTree();
+    });
+    listen<{ session_id: string | null }>("active-session-changed", (event) => {
+      activeSessionId = event.payload.session_id;
+      markActiveSessionRow();
+    });
+    // Renamed from a tab: reflect it here (the session may not be listed yet).
+    listen<{ session_id: string; title: string }>("session-title-changed", (event) => {
+      // Name cleared: let the tab fall back to the ai-title on the next sync.
+      if (!event.payload.title) {
+        lastAutoTitle.delete(event.payload.session_id);
+        window.setTimeout(() => void syncAutoTitles(), 300);
+      }
+      const pending = pendingSessions.find((x) => x.session_id === event.payload.session_id);
+      if (pending) {
+        pending.custom_title = event.payload.title;
+        renderTree();
+        return;
+      }
+      const s = allSessions.find((x) => x.session_id === event.payload.session_id);
+      if (!s) { void loadSessions(); return; }
+      if (s.custom_title === event.payload.title) return;
+      s.custom_title = event.payload.title;
+      renderTree();
+    });
+    void refreshOpenSessions();
+    window.setInterval(() => void syncAutoTitles(), 30000);
   })();
 }
+
+// ---------- F12 → devtools ----------
+// WebView2의 기본 F12 액셀러레이터는 Tauri 창에서 동작하지 않는다.
+// 릴리스 빌드에서는 Rust 쪽 커맨드가 no-op이라 아무 일도 일어나지 않는다.
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "F12") return;
+  e.preventDefault();
+  void invoke("toggle_devtools");
+});
