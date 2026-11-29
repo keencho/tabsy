@@ -1,9 +1,5 @@
-# Dependencies
-node_modules/
-
-# Build output
-dist/
-src-tauri/target/
+# 빌드 결과물
+native/target/
 
 # IDE
 .idea/
@@ -14,12 +10,3 @@ src-tauri/target/
 # OS
 .DS_Store
 Thumbs.db
-
-# Tauri
-src-tauri/gen/
-
-# Temp
-app-icon.png
-
-# Verbose 로그 (세션 화면 내용 전체라 절대 커밋 금지)
-_logs/
