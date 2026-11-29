@@ -8,8 +8,8 @@ use std::time::Duration;
 use base64::Engine;
 use serde::Deserialize;
 
-/// 옛 앱 tauri.conf.json 의 updater.endpoints 와 같은 주소
-pub const LATEST_JSON_URL: &str = "https://github.com/keencho/simple-claude-code-session-manager/releases/latest/download/latest.json";
+/// 배포 주소 (저장소 이름을 tabsy 로 바꿈. 옛 주소는 GitHub 가 여기로 넘겨 줘서 옛 앱도 이 파일을 받음)
+pub const LATEST_JSON_URL: &str = "https://github.com/keencho/tabsy/releases/latest/download/latest.json";
 /// 옛 앱 tauri.conf.json 의 updater.pubkey (minisign 공개키 파일 내용을 base64 로 감싼 것)
 pub const UPDATE_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDNCQzlBRDFGOENGNzhBMjYKUldRbWl2ZU1INjNKT3o3QitsN0xwWTcvdGFwU2U5ZnE5Y2JQTGVNcGVucFpLNTV4YnMrNlpyZk0K";
 /// latest.json 의 platforms 키

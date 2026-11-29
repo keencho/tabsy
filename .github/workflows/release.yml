@@ -40,6 +40,10 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked --version 0.11.8
 
+      - name: Build
+        run: cargo build --release -p ssm-gui
+
+      # cargo-packager 는 exe 를 빌드하지 않고 target/release 의 tabsy.exe 를 묶기만 함
       - name: Build installer
         run: cargo packager --release -p ssm-gui
 

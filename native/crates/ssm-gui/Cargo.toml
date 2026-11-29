@@ -32,7 +32,7 @@ product-name = "Tabsy"
 identifier = "io.github.keencho.tabsy"
 description = "Claude Code 세션 관리자"
 publisher = "keencho"
-homepage = "https://github.com/keencho/simple-claude-code-session-manager"
+homepage = "https://github.com/keencho/tabsy"
 formats = ["nsis"]
 out-dir = "../../target/release"
 binaries = [{ path = "tabsy", main = true }]
