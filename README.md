@@ -7,7 +7,7 @@ Claude Code 세션을 탭으로 다루는 Windows 데스크톱 앱입니다.
 
 ## 설치
 
-[Releases](https://github.com/keencho/tabsy/releases/latest)에서 `Tabsy_<버전>_x64-setup.exe`를 받아 실행합니다. 관리자 권한 없이 현재 사용자에게 설치됩니다.
+[Releases](https://github.com/keencho/tabsy/releases/latest)에서 `tabsy_<버전>_x64-setup.exe`를 받아 실행합니다. 관리자 권한 없이 현재 사용자에게 설치됩니다.
 
 - 새 버전은 앱이 알아서 확인합니다 (켤 때, 그리고 6시간마다). 설정 → "업데이트 확인"으로 바로 확인할 수도 있습니다.
 - 예전 앱(Simple Claude Code Session Manager, v1.x)을 쓰고 있었다면 그 앱의 업데이트로 Tabsy가 설치되고, 예전 앱은 자동으로 지워집니다. 설정·세션 이름·라벨은 그대로 이어집니다.
