@@ -66,7 +66,6 @@ cargo build --release -p ssm-gui      # 배포용 exe
 설치 파일은 [cargo-packager](https://github.com/crabnebula-dev/cargo-packager)로 만듭니다 (`cargo packager --release -p ssm-gui`). `v*` 태그를 올리면 GitHub Actions가 설치 파일을 만들어 서명하고 배포합니다.
 
 구성: `ssm-core`(데이터·세션·계정·업데이트), `ssm-term`(PTY + 터미널 엔진), `ssm-gui`(화면).
-예전 Tauri 앱 소스는 `src/`, `src-tauri/`에 남아 있습니다.
 
 ## 라이선스
 
