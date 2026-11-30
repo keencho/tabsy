@@ -73,6 +73,8 @@ Claude Code 테마는 `~/.claude.json`(계정별로는 `CLAUDE_CONFIG_DIR/.claud
 ## 배포
 
 1. `native/Cargo.toml`의 `[workspace.package] version`을 올립니다.
+   - 새 기능이 있으면 둘째 자리 (`2.1.2` → `2.2.0`), 고친 것만 있으면 셋째 자리 (`2.2.0` → `2.2.1`), 크게 갈아엎으면 첫째 자리 (`2.x` → `3.0.0`)
+   - 한 번 배포한 번호로 되돌리거나 더 낮은 번호를 쓰지 않습니다. 설치된 앱은 더 높은 번호만 업데이트로 받습니다.
 2. 커밋하고 `master`에 올린 뒤 같은 번호로 태그를 답니다 (`v2.0.1`).
 3. GitHub Actions(`.github/workflows/release.yml`)가 release 빌드 → cargo-packager로 NSIS 설치 파일 → minisign 서명 → `latest.json`을 만들어 Releases에 올립니다.
 
