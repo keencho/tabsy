@@ -82,6 +82,7 @@ fn main() {
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
+        terminal_view::init(cx);
         let _ = cx.text_system().add_fonts(vec![
             font!("Pretendard-Regular.otf"),
             font!("Pretendard-SemiBold.otf"),

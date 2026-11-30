@@ -68,6 +68,18 @@ pub enum TermEvent {
 
 impl EventEmitter<TermEvent> for TerminalView {}
 
+actions!(terminal, [SendTab, SendBackTab]);
+const KEY_CONTEXT: &str = "Terminal";
+
+/// Root 가 Tab 을 포커스 이동 단축키로 잡아서(단축키가 키 입력보다 먼저 실행됨)
+/// 터미널 안에서는 Tab 을 터미널 단축키로 묶어 Claude Code 에 그대로 보낸다.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", SendTab, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", SendBackTab, Some(KEY_CONTEXT)),
+    ]);
+}
+
 pub struct TerminalView {
     pub term: Terminal,
     pub focus: FocusHandle,
@@ -850,7 +862,16 @@ impl Render for TerminalView {
             .id("terminal")
             .size_full()
             .bg(bg)
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &SendTab, _, cx| {
+                cx.emit(TermEvent::Typed);
+                this.send(b"	".to_vec(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &SendBackTab, _, cx| {
+                cx.emit(TermEvent::Typed);
+                this.send(b"[Z".to_vec(), cx);
+            }))
             .cursor(if self.hover_link.is_some() {
                 CursorStyle::PointingHand
             } else if self.sb_hover || self.sb_drag.is_some() {
