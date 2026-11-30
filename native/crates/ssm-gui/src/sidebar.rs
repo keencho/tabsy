@@ -147,7 +147,7 @@ pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut 
                     this.filters_open = !this.filters_open;
                     cx.notify();
                 })))
-                .child(icon_btn("hide", if right { IconName::PanelRightClose } else { IconName::PanelLeftClose }, "사이드바 숨기기", pal.dim, pal).on_click(cx.listener(|this, _, _, cx| {
+                .child(icon_btn("hide", if right { IconName::PanelRightClose } else { IconName::PanelLeftClose }, format!("사이드바 접기 ({})", crate::keymap::key_for(&shared.read(cx).prefs.keymap, "sidebar")), pal.dim, pal).on_click(cx.listener(|this, _, _, cx| {
                     this.shared.update(cx, |s, cx| {
                         s.prefs.sidebar_hidden = true;
                         cx.notify();
@@ -211,7 +211,8 @@ fn note(text: &str, pal: Pal) -> impl IntoElement {
     div().px_2().py_4().text_sm().text_color(pal.dim).child(text.to_string())
 }
 
-pub fn icon_btn(id: &'static str, icon: IconName, tip: &'static str, color: Hsla, pal: Pal) -> Stateful<Div> {
+pub fn icon_btn(id: &'static str, icon: IconName, tip: impl Into<SharedString>, color: Hsla, pal: Pal) -> Stateful<Div> {
+    let tip: SharedString = tip.into();
     div()
         .id(id)
         .flex_none()
@@ -223,7 +224,7 @@ pub fn icon_btn(id: &'static str, icon: IconName, tip: &'static str, color: Hsla
         .cursor_pointer()
         .text_color(color)
         .hover(|s| s.bg(pal.raised).text_color(pal.fg))
-        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(window, cx))
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
         .child(Icon::new(icon).small())
 }
 

@@ -21,6 +21,8 @@ pub struct TermLook {
     pub fallbacks: Vec<String>,
     pub font_size: f32,
     pub line_height: f32,
+    /// 자간 (칸 너비에 더하는 px)
+    pub letter_spacing: f32,
     pub min_contrast: f32,
     pub cursor_blink: bool,
     /// 검색 하이라이트 색
@@ -339,6 +341,16 @@ impl TerminalView {
                 _ => {}
             }
         }
+        // Shift+Insert 붙여넣기, Ctrl+Insert 복사 (Windows 콘솔 관례)
+        if key == "insert" && !m.alt && m.shift != m.control {
+            if m.shift {
+                self.paste(cx);
+            } else {
+                self.copy_selection(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if m.shift && !m.control && (key == "pageup" || key == "pagedown") {
             self.term.scroll_page(key == "pageup");
             cx.notify();
@@ -528,13 +540,15 @@ impl TerminalView {
         let ts = window.text_system();
         let size = px(self.look.font_size);
         let font_id = ts.resolve_font(&self.font(false));
-        let cw = ts.advance(font_id, size, 'm').map(|s| s.width).unwrap_or(size * 0.6);
+        let base_cw = ts.advance(font_id, size, 'm').map(|s| s.width).unwrap_or(size * 0.6);
+        let cw = base_cw + px(self.look.letter_spacing);
         let ch = (size * self.look.line_height).round();
         let origin = bounds.origin + point(px(PAD), px(PAD));
         // 한글 글꼴은 보통 2칸보다 좁아서 글자 사이가 떠 보임 → 2칸 폭에 맞게 키움 (최대 25%)
         let probe = TextRun { len: "가".len(), font: self.font(false), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
         let gw = ts.shape_line("가".into(), size, &[probe], None).width;
-        let wide_scale = if gw > px(0.0) { ((cw * 2.0) / gw * 0.96).clamp(1.0, 1.25) } else { 1.0 };
+        // 자간은 빼고 잼 (자간을 늘렸다고 한글만 커지지 않게)
+        let wide_scale = if gw > px(0.0) { ((base_cw * 2.0) / gw * 0.96).clamp(1.0, 1.25) } else { 1.0 };
         self.metrics = Metrics { cw, ch, origin, bounds, wide_scale };
         let cols = ((bounds.size.width - px(PAD * 2.0)) / cw).floor().max(10.0) as usize;
         let rows = ((bounds.size.height - px(PAD * 2.0)) / ch).floor().max(2.0) as usize;

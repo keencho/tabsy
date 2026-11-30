@@ -98,6 +98,9 @@ pub struct Workspace {
     /// 마지막으로 그린 뱃지 (권한 요청인지, 수)
     last_badge: Option<Option<(bool, usize)>>,
     badge_at: std::time::Instant,
+    /// 마지막으로 정한 창 제목. 바뀔 때만 다시 정함
+    /// (매 프레임 SetWindowText 를 하면 작업 표시줄 단추가 다시 그려져 깜빡임 박자가 흐트러지고 강조가 풀림)
+    last_title: String,
     /// 탭 자동 제목을 맞춘 세션 목록 순번
     title_rev: u64,
     /// 끌고 있는 탭과 마지막 마우스 위치 (창 밖에 놓으면 새 창으로)
@@ -234,6 +237,7 @@ impl Workspace {
             seen_status: HashMap::new(),
             last_badge: None,
             badge_at: std::time::Instant::now(),
+            last_title: String::new(),
             sb_dragging: false,
             title_rev: 0,
             tab_drag: None,
@@ -383,7 +387,7 @@ impl Workspace {
         for t in &self.tabs {
             for p in &t.panes {
                 let v = p.view.read(cx);
-                let stale = v.look.family != look.family || v.look.fallbacks != look.fallbacks || v.look.line_height != look.line_height || v.look.cursor_blink != look.cursor_blink || v.look.theme.bg != look.theme.bg || v.look.theme.fg != look.theme.fg;
+                let stale = v.look.family != look.family || v.look.fallbacks != look.fallbacks || v.look.line_height != look.line_height || v.look.letter_spacing != look.letter_spacing || v.look.cursor_blink != look.cursor_blink || v.look.theme.bg != look.theme.bg || v.look.theme.fg != look.theme.fg;
                 let resize = size_changed && (v.look.font_size - old_size).abs() < 0.01;
                 if stale || resize {
                     let look = look.clone();
@@ -967,29 +971,75 @@ impl Workspace {
         let key = k.key.as_str();
         let n = self.tabs.len();
         let ti = self.active;
-        let five = key == "5" || key == "%";
+        // 바꿀 수 있는 단축키 (설정 → 단축키)
+        let act = crate::keymap::combo_of(k).and_then(|c| crate::keymap::action_for(&self.shared.read(cx).prefs.keymap, &c));
+        if let Some(id) = act {
+            let has_tab = n > 0;
+            let done = match id {
+                "sidebar" => {
+                    self.shared.update(cx, |s, cx| {
+                        s.prefs.sidebar_hidden = !s.prefs.sidebar_hidden;
+                        cx.notify();
+                    });
+                    true
+                }
+                "palette" => {
+                    crate::palette::open(self, window, cx);
+                    true
+                }
+                "settings" => {
+                    crate::settings::open(self.shared.clone(), window, cx);
+                    true
+                }
+                "statusbar" => {
+                    self.shared.update(cx, |s, cx| {
+                        s.prefs.statusbar_visible = !s.prefs.statusbar_visible;
+                        cx.notify();
+                    });
+                    true
+                }
+                "reopen" => {
+                    self.reopen_closed(window, cx);
+                    true
+                }
+                "closePane" if has_tab => {
+                    let pi = self.tabs[ti].focused;
+                    self.close_pane(ti, pi, window, cx);
+                    true
+                }
+                "split" if has_tab => {
+                    self.split(ti, None, window, cx);
+                    true
+                }
+                "splitOther" if has_tab => {
+                    self.pick_session_for_split(ti, window, cx);
+                    true
+                }
+                "zoom" if has_tab => {
+                    let pi = self.tabs[ti].focused;
+                    self.toggle_zoom(ti, pi, cx);
+                    true
+                }
+                "broadcast" if has_tab => {
+                    self.toggle_broadcast(ti, cx);
+                    true
+                }
+                _ => false,
+            };
+            if done {
+                // 팔레트·설정처럼 다른 곳에 초점을 주는 것은 그대로 둠
+                if !matches!(id, "palette" | "settings" | "splitOther") {
+                    self.focus_active(window, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         let mut handled = true;
         match (m.control, m.shift, m.alt) {
             (true, false, false) if key == "tab" && n > 0 => self.active = (self.active + 1) % n,
             (true, true, false) if key == "tab" && n > 0 => self.active = (self.active + n - 1) % n,
-            (true, true, false) if key == "w" && n > 0 => {
-                let pi = self.tabs[ti].focused;
-                self.close_pane(ti, pi, window, cx);
-            }
-            (true, true, false) if key == "t" => self.reopen_closed(window, cx),
-            (true, true, false) if five && n > 0 => self.split(ti, None, window, cx),
-            (true, true, true) if five && n > 0 => self.pick_session_for_split(ti, window, cx),
-            (true, true, false) if key == "enter" && n > 0 => {
-                let pi = self.tabs[ti].focused;
-                self.toggle_zoom(ti, pi, cx);
-            }
-            (true, false, true) if key == "b" && n > 0 => self.toggle_broadcast(ti, cx),
-            (true, true, false) if key == "b" => self.shared.update(cx, |s, cx| {
-                s.prefs.statusbar_visible = !s.prefs.statusbar_visible;
-                cx.notify();
-            }),
-            (true, false, false) if key == "," => crate::settings::open(self.shared.clone(), window, cx),
-            (true, true, false) if key == "p" => crate::palette::open(self, window, cx),
             (false, false, true) if (key == "left" || key == "right") && n > 0 => {
                 let t = &mut self.tabs[ti];
                 let len = t.panes.len();
@@ -1510,7 +1560,10 @@ impl Render for Workspace {
             Some((_, n)) => format!("({n}) {base}"),
             None => base,
         };
-        window.set_window_title(&title);
+        if title != self.last_title {
+            window.set_window_title(&title);
+            self.last_title = title;
+        }
 
         let tabs = self.render_tabs(cx);
         let panes = self.render_panes(cx);

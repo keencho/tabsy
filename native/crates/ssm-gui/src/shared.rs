@@ -288,6 +288,7 @@ impl Shared {
             fallbacks: vec![self.prefs.ko_font.clone(), "D2Coding".into(), "Malgun Gothic".into()],
             font_size: self.prefs.term_size,
             line_height: self.prefs.line_height,
+            letter_spacing: self.prefs.letter_spacing,
             // 색 보정 없이 원래 색 그대로 (Claude Code 의 흐린 힌트·diff 배경, 옛 앱과 같음)
             min_contrast: 1.0,
             cursor_blink: self.prefs.cursor_blink,
@@ -771,12 +772,13 @@ impl Shared {
         self.cfg = self.paths.load_config();
     }
 
-    /// 앱 테마에 맞는 Claude Code 테마 (ansi 판: 터미널 색 = 앱 테마 색을 그대로 씀)
+    /// 앱 테마에 맞는 Claude Code 테마. ansi 판은 터미널 색(앱 테마)을 그대로 쓰지만 diff 배경 같은 truecolor 색이 빠짐
     pub fn claude_theme(&self) -> &'static str {
-        if self.theme.light {
-            "light-ansi"
-        } else {
-            "dark-ansi"
+        match (self.theme.light, self.prefs.claude_ansi) {
+            (true, true) => "light-ansi",
+            (false, true) => "dark-ansi",
+            (true, false) => "light",
+            (false, false) => "dark",
         }
     }
 

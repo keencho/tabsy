@@ -1,6 +1,6 @@
 //! 새 앱 전용 설정 (`~/.simple-claude-manager/native.json`). 옛 config.json 은 건드리지 않음.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +29,8 @@ pub struct Prefs {
     pub ui_size: f32,
     pub term_size: f32,
     pub line_height: f32,
+    /// 터미널 자간 (칸 너비에 더하는 px)
+    pub letter_spacing: f32,
     pub cursor_blink: bool,
     /// 프로그램이 정한 제목(OSC)을 탭 제목에 쓸지
     pub osc_titles: bool,
@@ -45,6 +47,10 @@ pub struct Prefs {
     /// 작업 표시줄 깜빡임
     pub notify_flash: bool,
     pub maximized: bool,
+    /// 바꾼 단축키 (기능 id → "Alt+1"). 기본값은 keymap.rs
+    pub keymap: BTreeMap<String, String>,
+    /// Claude Code 를 ansi 테마로 (터미널 테마 색을 그대로 씀, 대신 diff 배경 없음). false 면 Claude 기본 dark/light
+    pub claude_ansi: bool,
 }
 
 impl Default for Prefs {
@@ -61,6 +67,7 @@ impl Default for Prefs {
             ui_size: 14.0,
             term_size: 14.0,
             line_height: 1.2,
+            letter_spacing: 0.0,
             cursor_blink: true,
             osc_titles: false,
             window: None,
@@ -70,6 +77,8 @@ impl Default for Prefs {
             notify_badge: true,
             notify_flash: true,
             maximized: false,
+            keymap: BTreeMap::new(),
+            claude_ansi: false,
         }
     }
 }

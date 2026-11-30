@@ -5,6 +5,7 @@ mod bg;
 mod devctl;
 mod dialogs;
 mod hook;
+mod keymap;
 mod palette;
 mod prefs;
 mod settings;
@@ -196,9 +197,11 @@ pub fn flash_window(window: &Window) {
         if GetForegroundWindow() as isize == hwnd {
             return;
         }
-        // 빠르게(0.25초 간격) 2번 깜빡인 뒤 작업 표시줄 단추를 강조한 채로 둠
-        // (Windows 가 진행 중인 깜빡임을 마저 끝내고 멈춰서, 짧고 빠르게 해야 켰을 때 남는 깜빡임이 거의 안 보임)
-        let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd as _, dwFlags: FLASHW_TRAY, uCount: 2, dwTimeout: 250 };
+        // Windows UX 지침(작업 표시줄): 주의가 필요하면 단추를 3번 깜빡이고, 앱을 켤 때까지 강조된 채로 둔다.
+        // 간격은 0 = 커서 깜빡임 속도(시스템 박자). 앞으로 오면 FLASHW_STOP 으로 바로 끔.
+        // (예전: 0.25초 2번은 안 보이고, 0.4초 6번은 급하고, 시스템 횟수 7번은 너무 길었음)
+        let count: u32 = 3;
+        let info = FLASHWINFO { cbSize: std::mem::size_of::<FLASHWINFO>() as u32, hwnd: hwnd as _, dwFlags: FLASHW_TRAY, uCount: count, dwTimeout: 0 };
         FlashWindowEx(&info);
     }
 }

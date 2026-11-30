@@ -46,7 +46,7 @@ const COMMANDS: &[(Cmd, &str, &str)] = &[
     (Cmd::ReopenClosed, "닫은 탭 다시 열기", "Ctrl+Shift+T"),
     (Cmd::Settings, "설정 열기", "Ctrl+,"),
     (Cmd::ToggleStatus, "상태 바 켜기/끄기", "Ctrl+Shift+B"),
-    (Cmd::ToggleSidebar, "사이드바 숨기기/보이기", ""),
+    (Cmd::ToggleSidebar, "사이드바 접기/펴기", ""),
     (Cmd::CheckUpdate, "업데이트 확인", ""),
     (Cmd::Reload, "세션 목록 새로고침", ""),
 ];
@@ -58,7 +58,18 @@ impl PaletteView {
         let mut out: Vec<Item> = COMMANDS
             .iter()
             .filter(|(_, t, _)| has(t))
-            .map(|(c, t, s)| Item { title: t.to_string(), sub: s.to_string(), kind: Kind::Cmd(*c) })
+            .map(|(c, t, s)| {
+                // 바꿀 수 있는 단축키는 지금 걸린 키로
+                let key = match c {
+                    Cmd::ReopenClosed => Some("reopen"),
+                    Cmd::Settings => Some("settings"),
+                    Cmd::ToggleStatus => Some("statusbar"),
+                    Cmd::ToggleSidebar => Some("sidebar"),
+                    _ => None,
+                };
+                let sub = key.map(|k| crate::keymap::key_for(&self.shared.read(cx).prefs.keymap, k)).unwrap_or_else(|| s.to_string());
+                Item { title: t.to_string(), sub, kind: Kind::Cmd(*c) }
+            })
             .collect();
         let s = self.shared.read(cx);
         let show_oneshot = s.cfg.show_oneshot();

@@ -60,7 +60,11 @@ Tabsy가 claude를 띄울 때:
 
 초록은 탭을 누르거나, 터미널을 누르거나, 키를 칠 때 지웁니다. 작업 표시줄 뱃지는 주황 + 초록 탭 수이고, 상태가 바뀔 때마다 갱신해서 창이 최소화돼 있어도 바뀝니다. 깜빡임은 창이 뒤에 있을 때만 걸고, Tabsy 창 어느 것이든 앞으로 오면 모든 창에서 끕니다.
 
-Claude Code 테마는 `~/.claude.json`(계정별로는 `CLAUDE_CONFIG_DIR/.claude.json`)에만 있어서, claude를 띄우기 직전에 `dark-ansi`로 맞춥니다. Claude Code는 켤 때 한 번만 테마를 읽기 때문에 라이트 테마는 넣지 않았습니다.
+Claude Code 테마는 `~/.claude.json`(계정별로는 `CLAUDE_CONFIG_DIR/.claude.json`)에만 있어서, claude를 띄우기 직전에 맞춥니다. 기본은 Claude 기본 색(`dark`/`light`, diff 배경 있음)이고, 설정 → 외관의 'Claude Code 색을 터미널 테마에 맞추기'를 켜면 `dark-ansi`/`light-ansi`(터미널 16색만, diff 배경 없음)입니다.
+
+## 단축키
+
+`keymap.rs`의 `ACTIONS`가 기본 키 표입니다. 바꾼 키만 `native.json`의 `keymap`에 저장하고, `workspace.rs`의 `capture_keys`가 누른 키를 `action_for`로 찾아 실행합니다. 설정에서 새 키를 받을 때는 `intercept_keystrokes`로 대화상자 Esc 등보다 먼저 가로챕니다. Ctrl+글자 하나(Claude Code·터미널 제어 키), 수정키 없는 키, 복사·붙여넣기 같은 키는 거부합니다.
 
 ## 확인용 실행
 

@@ -23,6 +23,7 @@ pub enum Section {
     Fonts,
     Look,
     Session,
+    Keys,
     Logs,
     Data,
 }
@@ -34,6 +35,7 @@ const SECTIONS: &[(Section, &str, IconName)] = &[
     (Section::Fonts, "글꼴", IconName::Type),
     (Section::Look, "외관", IconName::LayoutPanelLeft),
     (Section::Session, "세션", IconName::SquareTerminal),
+    (Section::Keys, "단축키", IconName::Keyboard),
     (Section::Logs, "로그", IconName::FileText),
     (Section::Data, "데이터", IconName::Database),
 ];
@@ -47,6 +49,7 @@ impl Section {
             "look" => Section::Look,
             "logs" => Section::Logs,
             "session" => Section::Session,
+            "keys" => Section::Keys,
             "data" => Section::Data,
             _ => Section::Usage,
         }
@@ -58,6 +61,11 @@ pub struct SettingsView {
     section: Section,
     font_query: Entity<InputState>,
     system_fonts: Vec<String>,
+    /// 새 키를 받는 중인 기능 id
+    recording: Option<&'static str>,
+    /// 키를 못 바꾼 이유 (기능 id, 이유)
+    key_msg: Option<(&'static str, String)>,
+    _rec: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
 
@@ -84,7 +92,7 @@ impl SettingsView {
         let mut system_fonts = cx.text_system().all_font_names();
         system_fonts.sort_by(|a, b| util::ko_cmp(a, b));
         system_fonts.dedup();
-        Self { shared, section, font_query, system_fonts, _subs: subs }
+        Self { shared, section, font_query, system_fonts, recording: None, key_msg: None, _rec: None, _subs: subs }
     }
 }
 
@@ -144,6 +152,7 @@ impl Render for SettingsView {
             Section::Fonts => self.fonts(cx).into_any_element(),
             Section::Look => self.look(cx).into_any_element(),
             Section::Session => self.session(cx).into_any_element(),
+            Section::Keys => self.keys(cx).into_any_element(),
             Section::Logs => self.logs(cx).into_any_element(),
             Section::Data => self.data(cx).into_any_element(),
         };
@@ -545,8 +554,9 @@ impl SettingsView {
             card(pal)
                 .flex_1()
                 .min_w_0()
-                .child(h_flex().gap_2().child(div().text_sm().font_semibold().child(title.to_string())).child(div().text_xs().text_color(pal.dim).child(hint.to_string())))
-                .child(div().text_xs().text_color(pal.accent).child(format!("지금: {current}")))
+                .child(div().text_sm().font_semibold().child(title.to_string()))
+                .child(div().text_xs().text_color(pal.dim).whitespace_normal().child(hint.to_string()))
+                .child(div().text_xs().text_color(pal.accent).truncate().child(format!("지금: {current}")))
                 .child(div().id(SharedString::from(format!("fl{which}"))).h(px(220.0)).overflow_y_scroll().child(list))
         };
         let ui = slot("화면 글꼴", "사이드바 · 설정", &p.ui_font, 0, false, false, cx);
@@ -573,9 +583,10 @@ impl SettingsView {
                     .child(stepper("화면 글자 크기", format!("{:.1}pt", p.ui_size), 0))
                     .child(stepper("터미널 글자 크기", format!("{:.0}pt", p.term_size), 1))
                     .child(stepper("터미널 줄 간격", format!("{:.2}", p.line_height), 2))
+                    .child(stepper("터미널 자간", format!("{:+.1}px", p.letter_spacing), 3))
                     .child(h_flex().child(Button::new("font-reset").label("기본값으로").small().on_click(move |_, window, cx| {
                         let shared = shared.clone();
-                        dialogs::confirm(window, cx, "글꼴 기본값", "글꼴과 글자 크기·줄 간격을 기본값으로 되돌릴까요?", "되돌리기", false, move |_, cx| {
+                        dialogs::confirm(window, cx, "글꼴 기본값", "글꼴과 글자 크기·줄 간격·자간을 기본값으로 되돌릴까요?", "되돌리기", false, move |_, cx| {
                         shared.update(cx, |s, cx| {
                             let d = crate::prefs::Prefs::default();
                             s.prefs.ui_font = d.ui_font;
@@ -585,6 +596,7 @@ impl SettingsView {
                             s.prefs.term_size = d.term_size;
                             s.size_rev += 1;
                             s.prefs.line_height = d.line_height;
+                            s.prefs.letter_spacing = d.letter_spacing;
                             crate::theme::apply(s.theme, &s.prefs.ui_font, &s.prefs.term_font, s.prefs.ui_size, cx);
                             cx.notify();
                         });
@@ -624,30 +636,6 @@ impl SettingsView {
                 })
             })
         };
-        let keys = [
-            ("Ctrl+Tab / Ctrl+Shift+Tab", "다음 / 이전 탭"),
-            ("Ctrl+Shift+T", "닫은 탭 다시 열기"),
-            ("Ctrl+Shift+5", "같은 세션으로 분할"),
-            ("Ctrl+Shift+Alt+5", "다른 세션으로 분할"),
-            ("Ctrl+Shift+W", "pane 닫기"),
-            ("Ctrl+Shift+Enter", "전체화면(줌)"),
-            ("Alt+← / →", "pane 이동"),
-            ("Alt+Shift+← / →", "구분선 옮기기"),
-            ("Ctrl+Alt+B", "브로드캐스트"),
-            ("Ctrl+Shift+B", "상태 바"),
-            ("Ctrl+,", "설정"),
-            ("Ctrl+Shift+P", "커맨드 팔레트 (세션 찾기·명령)"),
-            ("Ctrl+F", "터미널 검색"),
-            ("Ctrl+휠 · Ctrl+= / - / 0", "글자 크기"),
-            ("Ctrl+C / Ctrl+Shift+C", "복사 (선택 있을 때)"),
-            ("Ctrl+V / Ctrl+Shift+V", "붙여넣기"),
-            ("Shift+Enter / Ctrl+Enter", "줄바꿈"),
-            ("Shift+PgUp / PgDn", "스크롤"),
-        ];
-        let mut kc = card(pal).child(heading("단축키", None, pal));
-        for (k, d) in keys {
-            kc = kc.child(h_flex().text_sm().child(div().w(px(240.0)).font_family(p.term_font.clone()).text_xs().child(k)).child(div().text_color(pal.dim).child(d)));
-        }
         let cur_mode = s.permission_mode();
         let mut mode_row = h_flex().gap_1p5().flex_wrap();
         let mut mode_desc = String::new();
@@ -670,18 +658,19 @@ impl SettingsView {
             .child(div().text_sm().child("권한 모드"))
             .child(mode_row)
             .child(div().text_xs().text_color(pal.dim).child(format!("{mode_desc} · 새로 여는 세션부터 적용. 세션 우클릭 → '권한 모드로 재개'로 하나만 다르게 열 수도 있습니다.")))
-            .child(sw("newwin", "세션을 기본적으로 새 창에서 열기", p.open_new_window, |p, v| p.open_new_window = v));
+            .child(sw("newwin", "세션을 기본적으로 새 창에서 열기", p.open_new_window, |p, v| p.open_new_window = v))
+            .child(sw("ansi", "Claude Code 색을 터미널 테마에 맞추기 (ansi 테마)", p.claude_ansi, |p, v| p.claude_ansi = v))
+            .child(div().text_xs().text_color(pal.dim).whitespace_normal().child("켜면 Claude Code 가 터미널 테마의 16색만 씁니다. 끄면 Claude 기본 색(dark/light)이라 diff 의 초록·빨강 배경이 보입니다. 새로 여는 세션부터 적용."));
         v_flex()
             .gap_3()
             .child(launch)
             .child(card(pal).child(heading("사이드바 위치", None, pal)).child(h_flex().gap_2().child(pos_btn("왼쪽", SidebarPos::Left)).child(pos_btn("오른쪽", SidebarPos::Right))))
             .child(
                 card(pal)
-                    .child(sw("sb", "터미널 상태 바 (Ctrl+Shift+B)", p.statusbar_visible, |p, v| p.statusbar_visible = v))
+                    .child(sw("sb", "터미널 상태 바", p.statusbar_visible, |p, v| p.statusbar_visible = v))
                     .child(sw("blink", "커서 깜빡임", p.cursor_blink, |p, v| p.cursor_blink = v))
                     .child(sw("osc", "프로그램이 정한 제목을 탭 제목으로 쓰기", p.osc_titles, |p, v| p.osc_titles = v)),
             )
-            .child(kc)
     }
 
     // ───────── 세션 ─────────
@@ -734,6 +723,148 @@ impl SettingsView {
                     }))
                     .child(div().text_xs().text_color(pal.dim).child("claude -p 나 SDK 로 스크립트가 만든 세션입니다. 보통은 숨겨 둡니다.")),
             )
+    }
+
+    // ───────── 단축키 ─────────
+    fn start_record(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.key_msg = None;
+        if self.recording == Some(id) {
+            self.recording = None;
+            self._rec = None;
+            cx.notify();
+            return;
+        }
+        self.recording = Some(id);
+        // 다른 단축키·대화상자(Esc 닫기)보다 먼저 가로챔
+        let this = cx.entity().downgrade();
+        self._rec = Some(cx.intercept_keystrokes(move |ev, _window, cx| {
+            let ks = ev.keystroke.clone();
+            let mut taken = false;
+            let _ = this.update(cx, |v, cx| taken = v.on_record(&ks, cx));
+            if taken {
+                cx.stop_propagation();
+            }
+        }));
+        cx.notify();
+    }
+
+    /// 받는 중이면 true (그 키는 다른 데로 안 넘김)
+    fn on_record(&mut self, ks: &Keystroke, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.recording else { return false };
+        if ks.key == "escape" && !ks.modifiers.modified() {
+            self.recording = None;
+            cx.notify();
+            return true;
+        }
+        let Some(combo) = crate::keymap::combo_of(ks) else { return true };
+        let res = self.shared.update(cx, |s, cx| {
+            let r = crate::keymap::set_key(&mut s.prefs.keymap, id, &combo);
+            cx.notify();
+            r
+        });
+        self.key_msg = res.err().map(|e| (id, e));
+        self.recording = None;
+        cx.notify();
+        true
+    }
+
+    fn keys(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let custom = s.prefs.keymap.clone();
+        let mono = s.prefs.term_font.clone();
+        let any_custom = !custom.is_empty();
+        let chips = |combo: &str| {
+            let mut row = h_flex().gap_1().flex_wrap().justify_end();
+            for (i, alt) in crate::keymap::alternatives(combo).into_iter().enumerate() {
+            if i > 0 {
+                row = row.child(div().px_0p5().text_xs().text_color(pal.dim).child("/"));
+            }
+            for k in crate::keymap::parts(alt) {
+                row = row.child(
+                    div()
+                        .px_1p5()
+                        .min_w(px(22.0))
+                        .h(px(22.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.0))
+                        .border_1()
+                        .border_b_2()
+                        .border_color(pal.border)
+                        .bg(pal.bg)
+                        .text_xs()
+                        .font_family(mono.clone())
+                        .text_color(pal.fg)
+                        .child(k),
+                );
+            }
+            }
+            row
+        };
+        let mut cols = h_flex().gap_8().items_start();
+        for g in crate::keymap::GROUPS {
+            let mut list = v_flex().gap_0p5();
+            for a in crate::keymap::ACTIONS.iter().filter(|a| a.group == *g) {
+                let id = a.id;
+                let rec = self.recording == Some(id);
+                let changed = crate::keymap::is_custom(&custom, id);
+                let combo = crate::keymap::key_for(&custom, id);
+                let mut row = h_flex().min_h(px(34.0)).gap_2().text_sm().child(div().flex_1().min_w(px(72.0)).text_color(if changed { pal.fg } else { pal.dim }).child(a.label));
+                if a.editable {
+                    if changed && !rec {
+                        row = row.child(Button::new(SharedString::from(format!("kr-{id}"))).icon(Icon::new(IconName::RotateCcw)).ghost().xsmall().tooltip("원래대로").on_click(cx.listener(move |this, _, _, cx| {
+                            this.key_msg = None;
+                            this.shared.update(cx, |s, cx| {
+                                crate::keymap::reset_key(&mut s.prefs.keymap, id);
+                                cx.notify();
+                            });
+                        })));
+                    }
+                    row = row.child(
+                        h_flex()
+                            .id(SharedString::from(format!("k-{id}")))
+                            .h(px(30.0))
+                            .min_w(px(120.0))
+                            .px_1p5()
+                            .justify_end()
+                            .rounded_md()
+                            .border_1()
+                            .cursor_pointer()
+                            .border_color(if rec { pal.accent } else { transparent_black() })
+                            .bg(if rec { pal.accent.opacity(0.15) } else { transparent_black() })
+                            .hover(|st| st.border_color(pal.border).bg(pal.hover))
+                            .child(if rec { div().px_1().text_xs().text_color(pal.accent).child("키를 누르세요").into_any_element() } else { chips(&combo).into_any_element() })
+                            .on_click(cx.listener(move |this, _, _, cx| this.start_record(id, cx))),
+                    );
+                } else {
+                    row = row.child(h_flex().gap_1p5().px_1p5().child(Icon::new(IconName::Lock).xsmall().text_color(pal.dim)).child(chips(&combo)));
+                }
+                let mut item = v_flex().child(row);
+                if let Some((mid, msg)) = &self.key_msg {
+                    if *mid == id {
+                        item = item.child(div().pb_1().text_xs().text_right().text_color(pal.danger).whitespace_normal().child(msg.clone()));
+                    }
+                }
+                list = list.child(item);
+            }
+            cols = cols.child(v_flex().flex_1().min_w_0().gap_1().child(div().text_xs().font_semibold().text_color(pal.dim).pb_1().child(g.to_string())).child(list));
+        }
+        let shared = self.shared.clone();
+        let top = h_flex()
+            .gap_3()
+            .child(div().flex_1().text_sm().text_color(pal.dim).whitespace_normal().child("바꿀 키를 누른 뒤 새 키를 누르세요. Esc 로 취소합니다. Ctrl 이나 Alt 를 섞어야 하고, 잠긴 키는 바꿀 수 없습니다."))
+            .child(Button::new("keys-reset").icon(Icon::new(IconName::RotateCcw)).label("모두 원래대로").small().disabled(!any_custom).on_click(move |_, window, cx| {
+                let shared = shared.clone();
+                dialogs::confirm(window, cx, "단축키", "단축키를 전부 처음대로 되돌릴까요?", "되돌리기", false, move |_, cx| {
+                    shared.update(cx, |s, cx| {
+                        s.prefs.keymap.clear();
+                        cx.notify();
+                    })
+                });
+            }));
+        v_flex().gap_4().child(top).child(card(pal).p_5().child(cols))
     }
 
     // ───────── 로그 ─────────
@@ -891,9 +1022,11 @@ fn step(shared: &Entity<Shared>, which: u8, d: f32, cx: &mut App) {
                 s.prefs.term_size = (s.prefs.term_size + d).clamp(8.0, 28.0);
                 s.size_rev += 1;
             }
-            _ => s.prefs.line_height = ((s.prefs.line_height + d * 0.02) * 100.0).round() / 100.0,
+            2 => s.prefs.line_height = ((s.prefs.line_height + d * 0.02) * 100.0).round() / 100.0,
+            _ => s.prefs.letter_spacing = ((s.prefs.letter_spacing + d * 0.5) * 2.0).round() / 2.0,
         }
         s.prefs.line_height = s.prefs.line_height.clamp(1.0, 1.6);
+        s.prefs.letter_spacing = s.prefs.letter_spacing.clamp(-1.0, 4.0);
         crate::theme::apply(s.theme, &s.prefs.ui_font, &s.prefs.term_font, s.prefs.ui_size, cx);
         cx.notify();
     });
