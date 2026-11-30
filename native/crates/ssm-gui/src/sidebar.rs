@@ -27,6 +27,8 @@ struct Node {
     label: Option<String>,
     folder: String,
     path: String,
+    /// 묶음에 든 프로젝트 (폴더, 경로). 세션이 남아 있는 폴더만
+    members: Vec<(String, String)>,
     sessions: Vec<SessionInfo>,
 }
 
@@ -51,23 +53,33 @@ fn in_tag(ws: &Workspace, x: &SessionInfo) -> bool {
 }
 
 fn build_nodes(s: &Shared, list: Vec<SessionInfo>) -> Vec<Node> {
-    let mut label_folders: BTreeMap<String, usize> = BTreeMap::new();
-    for l in s.data.project_labels.values().filter(|l| !l.is_empty()) {
-        *label_folders.entry(l.clone()).or_default() += 1;
+    // 라벨별 프로젝트: 세션이 남아 있는 폴더만 셈 (지운 폴더의 라벨이 남아 '6개 프로젝트' 처럼 부풀지 않게)
+    let mut label_members: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for x in &s.data.sessions {
+        if let Some(l) = s.project_label(&x.project_folder).filter(|l| !l.is_empty()) {
+            let m = label_members.entry(l.clone()).or_default();
+            if !m.iter().any(|(f, _)| *f == x.project_folder) {
+                m.push((x.project_folder.clone(), x.project_path.clone()));
+            }
+        }
+    }
+    for m in label_members.values_mut() {
+        m.sort_by(|a, b| util::ko_cmp(&util::last_segment(&a.1), &util::last_segment(&b.1)));
     }
     let mut map: BTreeMap<String, Node> = BTreeMap::new();
     for x in list {
         let label = s.project_label(&x.project_folder).cloned();
         let key = label.clone().unwrap_or_else(|| format!("__unlabeled__:{}", x.project_folder));
         let node = map.entry(key.clone()).or_insert_with(|| {
-            let count = label.as_ref().and_then(|l| label_folders.get(l)).copied().unwrap_or(0);
+            let members = label.as_ref().and_then(|l| label_members.get(l)).cloned().unwrap_or_default();
+            let count = members.len();
             let is_group = count >= 2;
             let (name, sub) = match &label {
                 Some(l) if is_group => (l.clone(), Some(format!("{count}개 프로젝트"))),
                 Some(l) => (l.clone(), Some(util::last_segment(&x.project_path))),
                 None => (util::last_segment(&x.project_path), None),
             };
-            Node { key, name, sub, is_group, label: label.clone(), folder: x.project_folder.clone(), path: x.project_path.clone(), sessions: vec![] }
+            Node { key, name, sub, is_group, label: label.clone(), folder: x.project_folder.clone(), path: x.project_path.clone(), members, sessions: vec![] }
         });
         node.sessions.push(x);
     }
@@ -312,6 +324,7 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
     let key = node.key.clone();
     let ws = cx.entity().downgrade();
     let (path, folder, label, is_group) = (node.path.clone(), node.folder.clone(), node.label.clone(), node.is_group);
+    let members = node.members.clone();
     h_flex()
         .id(SharedString::from(format!("grp-{}", node.key)))
         .h(px(30.0))
@@ -338,13 +351,53 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
                 cx.notify();
             });
         }))
-        .context_menu(move |menu, _, _| {
+        .context_menu(move |menu, window, cx| {
             let ws = ws.clone();
             if is_group {
                 let label = label.clone().unwrap_or_default();
-                let (w1, w2, l1, l2) = (ws.clone(), ws.clone(), label.clone(), label.clone());
+                let (w1, w2, w3, l1, l2, l3) = (ws.clone(), ws.clone(), ws.clone(), label.clone(), label.clone(), label.clone());
+                // 새 세션: 묶음 안 프로젝트 고르기 + 다른 폴더(고르면 이 묶음에 넣고 시작)
+                let new_in = {
+                    let (ws, members, label) = (ws.clone(), members.clone(), label.clone());
+                    move |m: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                        let mut m = m;
+                        for (f, p) in &members {
+                            let (ws, f, p) = (ws.clone(), f.clone(), p.clone());
+                            m = m.item(PopupMenuItem::new(util::last_segment(&p)).icon(IconName::Folder).on_click(move |_, window, cx| {
+                                let _ = ws.update(cx, |this, cx| this.start_new(&p, &f, None, None, false, window, cx));
+                            }));
+                        }
+                        let (ws, label) = (ws.clone(), label.clone());
+                        m.separator().item(PopupMenuItem::new("다른 폴더 선택… (이 묶음에 추가)").icon(IconName::FolderOpen).on_click(move |_, window, cx| {
+                            let label = label.clone();
+                            let _ = ws.update(cx, |this, cx| open_folder_into_group(this, label, window, cx));
+                        }))
+                    }
+                };
+                // 묶음에서 빼기: 그 프로젝트만 라벨 지움
+                let remove = {
+                    let (ws, members) = (ws.clone(), members.clone());
+                    move |m: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                        let mut m = m;
+                        for (f, p) in &members {
+                            let (ws, f) = (ws.clone(), f.clone());
+                            m = m.item(PopupMenuItem::new(util::last_segment(p)).on_click(move |_, _, cx| {
+                                with_shared(&ws, cx, |s, cx| {
+                                    let _ = s.paths.set_project_label(&f, "");
+                                    s.reload();
+                                    cx.notify();
+                                });
+                            }));
+                        }
+                        m
+                    }
+                };
                 return menu
+                    .submenu_with_icon(Some(Icon::new(IconName::Plus)), "새 세션 시작", window, cx, new_in)
+                    .separator()
                     .item(PopupMenuItem::new("그룹 라벨 편집").icon(IconName::Pencil).on_click(move |_, window, cx| edit_group_label(&w1, &l1, window, cx)))
+                    .submenu("묶음에서 빼기", window, cx, remove)
+                    .item(PopupMenuItem::new("묶음 풀기").icon(IconName::Ungroup).on_click(move |_, window, cx| ungroup(&w3, &l3, window, cx)))
                     .separator()
                     .item(PopupMenuItem::new("그룹 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_group(&w2, &l2, window, cx)));
             }
@@ -737,6 +790,42 @@ fn edit_group_label(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window
             cx.notify();
         });
     });
+}
+
+/// 묶음 풀기: 이 라벨이 붙은 프로젝트 전부에서 라벨을 지움 (세션은 그대로)
+fn ungroup(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window, cx: &mut App) {
+    let Some(folders) = read_shared(ws, cx, |s| s.folders_for_label(label)) else { return };
+    let ws = ws.clone();
+    dialogs::confirm(window, cx, "묶음 풀기", &format!("\"{label}\" 묶음을 풀까요?\n프로젝트는 따로따로 보이고, 세션은 지워지지 않습니다."), "풀기", false, move |_, cx| {
+        with_shared(&ws, cx, |s, cx| {
+            for f in &folders {
+                let _ = s.paths.set_project_label(f, "");
+            }
+            s.reload();
+            cx.notify();
+        });
+    });
+}
+
+/// 폴더를 골라 이 묶음에 넣고 새 세션 시작
+fn open_folder_into_group(ws: &mut Workspace, label: String, window: &mut Window, cx: &mut Context<Workspace>) {
+    let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(format!("'{label}' 묶음에 넣을 폴더 선택").into()) });
+    let nw = ws.new_window(cx);
+    cx.spawn_in(window, async move |this, cx| {
+        let Ok(Ok(Some(paths))) = rx.await else { return };
+        let Some(dir) = paths.into_iter().next() else { return };
+        let path = dir.to_string_lossy().to_string();
+        let folder = ssm_core::sessions::encode_path_to_folder(&path);
+        let _ = this.update_in(cx, |this, window, cx| {
+            this.shared.update(cx, |s, cx| {
+                let _ = s.paths.set_project_label(&folder, &label);
+                s.reload();
+                cx.notify();
+            });
+            this.start_new(&path, &folder, None, None, nw, window, cx);
+        });
+    })
+    .detach();
 }
 
 fn delete_group(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window, cx: &mut App) {

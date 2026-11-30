@@ -101,6 +101,8 @@ pub struct Workspace {
     /// 마지막으로 정한 창 제목. 바뀔 때만 다시 정함
     /// (매 프레임 SetWindowText 를 하면 작업 표시줄 단추가 다시 그려져 깜빡임 박자가 흐트러지고 강조가 풀림)
     last_title: String,
+    /// 창이 앞으로 온 시각. 창을 켜려고 누른 첫 클릭은 '확인'으로 치지 않음 (강조만 끄고 뱃지·초록 점은 남김)
+    activated_at: Option<std::time::Instant>,
     /// 탭 자동 제목을 맞춘 세션 목록 순번
     title_rev: u64,
     /// 끌고 있는 탭과 마지막 마우스 위치 (창 밖에 놓으면 새 창으로)
@@ -161,6 +163,7 @@ impl Workspace {
         // 이 창이 앞으로 오면 모든 Tabsy 창의 깜빡임을 끔 (작업 표시줄 단추가 하나로 묶여 있어서)
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.activated_at = Some(std::time::Instant::now());
                 crate::stop_flash(window);
                 this.shared.update(cx, |s, cx| {
                     s.push_cmd(crate::shared::WsCmd::StopFlash);
@@ -238,6 +241,7 @@ impl Workspace {
             last_badge: None,
             badge_at: std::time::Instant::now(),
             last_title: String::new(),
+            activated_at: None,
             sb_dragging: false,
             title_rev: 0,
             tab_drag: None,
@@ -443,7 +447,7 @@ impl Workspace {
         self.open(spec, title, new_window, window, cx);
     }
 
-    fn on_term_event(&mut self, pane_id: &str, ev: &TermEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_term_event(&mut self, pane_id: &str, ev: &TermEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some((ti, pi)) = self.find_pane(pane_id) else { return };
         match ev {
             TermEvent::Copied(t) => self.show_toast(util::copied_label(t), cx),
@@ -477,12 +481,17 @@ impl Workspace {
             TermEvent::Focused => {
                 self.tabs[ti].focused = pi;
                 self.active = ti;
-                let id = pane_id.to_string();
-                self.shared.update(cx, |s, cx| {
-                    if s.clear_seen(&id) {
-                        cx.notify();
-                    }
-                });
+                // 창을 켜려고 누른 클릭이면 완료 표시를 지우지 않음 (작업 표시줄 강조만 꺼지고 뱃지는 남게)
+                // (활성화 알림이 클릭보다 늦게 올 수도 있어서 '아직 비활성' 도 같이 봄)
+                let activating = !window.is_window_active() || self.activated_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+                if !activating {
+                    let id = pane_id.to_string();
+                    self.shared.update(cx, |s, cx| {
+                        if s.clear_seen(&id) {
+                            cx.notify();
+                        }
+                    });
+                }
             }
             TermEvent::Input(bytes) => {
                 // 브로드캐스트: 탭 안 살아 있는 pane 모두에
