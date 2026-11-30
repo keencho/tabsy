@@ -73,6 +73,8 @@ pub enum HookState {
     Permission,
     /// 한동안 입력을 기다림 (알림)
     Waiting,
+    /// 답은 마쳤지만 백그라운드 작업(서브에이전트·셸)이 아직 돌고 있음. 끝나면 claude 가 다시 깨어남
+    Background,
     /// 답을 마침
     Done,
 }
@@ -89,6 +91,7 @@ impl HookState {
     pub fn label(self) -> &'static str {
         match self {
             HookState::Working => "작업 중",
+            HookState::Background => "백그라운드 작업 중",
             HookState::Permission => "권한 요청",
             HookState::Waiting => "입력 대기",
             HookState::Done => "완료",
@@ -645,11 +648,14 @@ impl Shared {
                 let kind = s("notification_type");
                 if kind.contains("permission") || msg.to_lowercase().contains("permission") {
                     self.set_status(pane, HookState::Permission, msg);
-                } else if !matches!(self.pane_status.get(pane).map(|p| p.state), Some(HookState::Done)) {
+                } else if !matches!(self.pane_status.get(pane).map(|p| p.state), Some(HookState::Done | HookState::Background)) {
                     self.set_status(pane, HookState::Waiting, msg);
                 }
             }
-            "Stop" => self.set_status(pane, HookState::Done, String::new()),
+            "Stop" => {
+                let (state, detail) = stop_state(&m.data);
+                self.set_status(pane, state, detail);
+            }
             "SessionEnd" => {
                 self.pane_status.remove(pane);
             }
@@ -665,7 +671,7 @@ impl Shared {
             match st.state {
                 HookState::Permission => perm += 1,
                 HookState::Done | HookState::Waiting => done += 1,
-                HookState::Working => {}
+                HookState::Working | HookState::Background => {}
             }
         }
         (perm, done)
@@ -673,7 +679,7 @@ impl Shared {
 
     /// 권한 요청·완료·입력 대기 표시를 모두 지움 (설정의 수동 초기화). 작업 중 표시는 남김
     pub fn clear_attention(&mut self) {
-        self.pane_status.retain(|_, st| matches!(st.state, HookState::Working));
+        self.pane_status.retain(|_, st| matches!(st.state, HookState::Working | HookState::Background));
     }
 
     /// 사용자가 pane 에 키를 눌렀으면: 권한 요청은 답한 것으로 보고 다시 작업 중
@@ -808,9 +814,46 @@ impl Shared {
     }
 }
 
+/// Stop hook 입력 → 상태. 백그라운드 작업이 돌고 있으면 완료가 아니라 대기 (끝나면 claude 가 다시 깨어나 일함)
+fn stop_state(data: &serde_json::Value) -> (HookState, String) {
+    let running: Vec<&str> = data
+        .get("background_tasks")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter(|t| t.get("status").and_then(|s| s.as_str()) == Some("running")).map(|t| t.get("type").and_then(|s| s.as_str()).unwrap_or("")).collect())
+        .unwrap_or_default();
+    if running.is_empty() {
+        return (HookState::Done, String::new());
+    }
+    let count = |f: &dyn Fn(&str) -> bool| running.iter().filter(|t| f(t)).count();
+    let parts: Vec<String> = [("서브에이전트", count(&|t| t == "subagent")), ("셸", count(&|t| t == "shell")), ("작업", count(&|t| t != "subagent" && t != "shell"))]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name} {n}개"))
+        .collect();
+    (HookState::Background, parts.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::apply_permission_mode;
+    use super::{apply_permission_mode, stop_state, HookState};
+
+    #[test]
+    fn stop_waits_for_background_tasks() {
+        let none = serde_json::json!({ "background_tasks": [] });
+        assert_eq!(stop_state(&none), (HookState::Done, String::new()));
+        assert_eq!(stop_state(&serde_json::json!({})), (HookState::Done, String::new()));
+        // 실제 claude 2.1.333 이 보낸 모양
+        let running = serde_json::json!({ "background_tasks": [
+            { "id": "a1", "type": "subagent", "status": "running", "description": "Sleep 30", "agent_type": "general-purpose" },
+            { "id": "b1", "type": "shell", "status": "running", "description": "Sleep 20", "command": "sleep 20" },
+            { "id": "c1", "type": "shell", "status": "completed", "description": "old" }
+        ]});
+        assert_eq!(stop_state(&running), (HookState::Background, "서브에이전트 1개, 셸 1개".to_string()));
+        let shell = serde_json::json!({ "background_tasks": [{ "id": "b1", "type": "shell", "status": "running" }] });
+        assert_eq!(stop_state(&shell), (HookState::Background, "셸 1개".to_string()));
+        let other = serde_json::json!({ "background_tasks": [{ "id": "w", "type": "workflow", "status": "running" }] });
+        assert_eq!(stop_state(&other), (HookState::Background, "작업 1개".to_string()));
+    }
 
     #[test]
     fn permission_mode_args() {

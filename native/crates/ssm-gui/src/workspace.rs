@@ -1138,7 +1138,7 @@ impl Workspace {
                     if let Some(st) = s.pane_status.get(&p.id) {
                         let rank = |h: crate::shared::HookState| match h {
                             Permission => 3,
-                            Working => 2,
+                            Working | Background => 2,
                             Done | Waiting => 1,
                         };
                         if best.as_ref().is_none_or(|(b, _)| rank(st.state) > rank(*b)) {
@@ -1152,7 +1152,7 @@ impl Workspace {
             let show_dots = self.shared.read(cx).prefs.notify_dots;
             let status_color = status.as_ref().filter(|_| show_dots).map(|(st, _)| match st {
                 crate::shared::HookState::Permission => pal.warn,
-                crate::shared::HookState::Working => pal.accent,
+                crate::shared::HookState::Working | crate::shared::HookState::Background => pal.accent,
                 _ => pal.ok,
             });
             let (tip_kind, deletable) = {
