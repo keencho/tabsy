@@ -411,6 +411,7 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
             let (wl, pl, fl) = (ws.clone(), path.clone(), folder.clone());
             let (wd, pd, fd) = (ws.clone(), path.clone(), folder.clone());
             let po = path.clone();
+            let (wc, pc) = (ws.clone(), path.clone());
             menu.item(new("새 세션 시작", None, false).icon(IconName::Plus))
                 .item(new("새 창에서 새 세션", None, true))
                 .separator()
@@ -432,6 +433,11 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
                 .item(PopupMenuItem::new("프로젝트 라벨 편집").icon(IconName::Tag).on_click(move |_, window, cx| edit_project_label(&wl, &fl, &pl, window, cx)))
                 .item(PopupMenuItem::new("폴더 열기").icon(IconName::FolderOpen).on_click(move |_, _, _| {
                     let _ = ssm_core::open_path_in_os(std::path::Path::new(&po));
+                }))
+                .item(PopupMenuItem::new("이 프로젝트 구성").icon(IconName::Settings).on_click(move |_, window, cx| {
+                    let Some(this) = wc.upgrade() else { return };
+                    let shared = this.read(cx).shared.clone();
+                    crate::claude_config_view::open_for_project(shared, std::path::PathBuf::from(&pc), window, cx);
                 }))
                 .separator()
                 .item(PopupMenuItem::new("프로젝트 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_project(&wd, &fd, &pd, window, cx)))
@@ -458,6 +464,7 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Contex
     let acc = s.account(&s.session_account(x)).filter(|a| !a.is_default()).cloned();
     let sid = x.session_id.clone();
     let folder = x.project_folder.clone();
+    let project_path = x.project_path.clone();
     let new_window = ws.new_window(cx);
 
     // 시간은 제목 오른쪽에 흐리게 (옛 앱과 같음), 아래 줄은 폴더·계정·라벨·브랜치가 있을 때만
@@ -555,6 +562,14 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Contex
                 .item(with("제목 편집", edit_title).icon(IconName::Pencil))
                 .item(with("라벨 편집", edit_labels).icon(IconName::Tag))
                 .item(with("세션 ID 복사", |_, sid, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(sid.to_string()))).icon(IconName::Copy))
+                .item({
+                    let (ws, pp) = (ws.clone(), project_path.clone());
+                    PopupMenuItem::new("이 프로젝트 구성").icon(IconName::Settings).on_click(move |_, window, cx| {
+                        let Some(this) = ws.upgrade() else { return };
+                        let shared = this.read(cx).shared.clone();
+                        crate::claude_config_view::open_for_project(shared, std::path::PathBuf::from(&pp), window, cx);
+                    })
+                })
                 .separator()
                 .item(with("삭제", delete_session).icon(IconName::Trash))
         })

@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod bg;
+mod claude_config_view;
 mod devctl;
 mod dialogs;
 mod hook;

@@ -5,6 +5,7 @@
 //! 앱이 백그라운드 스레드에서 부른다.
 
 pub mod accounts;
+pub mod claude_config;
 pub mod config;
 pub mod labels;
 pub mod launch;
@@ -12,6 +13,7 @@ pub mod oauth;
 pub mod open_sessions;
 pub mod paths;
 pub mod sessions;
+pub mod temp_files;
 pub mod update;
 pub mod usage;
 
@@ -19,6 +21,7 @@ pub use accounts::{
     parse_accounts, parse_auth_status, resolve_account_name_with, run_claude_auth_status, Account,
     AccountAuthInfo, DEFAULT_ACCOUNT_NAME,
 };
+pub use claude_config::{CfgItem, CfgKind};
 pub use config::AppConfig;
 pub use labels::{Labels, MetadataExport, MetadataPaths};
 pub use launch::{
@@ -35,4 +38,5 @@ pub use sessions::{
     decode_folder_to_path, encode_path_to_folder, extract_first_prompt_from_jsonl,
     sort_sessions_by_modified, ProjectInfo, SessionInfo,
 };
+pub use temp_files::{claude_temp_dir, CleanResult, TempUsage};
 pub use usage::{normalize_model, SessionUsage, UsageAggregator, UsageReport, UsageTotals};

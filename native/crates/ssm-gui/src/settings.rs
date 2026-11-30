@@ -23,6 +23,7 @@ pub enum Section {
     Fonts,
     Look,
     Session,
+    Claude,
     Keys,
     Logs,
     Data,
@@ -35,6 +36,7 @@ const SECTIONS: &[(Section, &str, IconName)] = &[
     (Section::Fonts, "글꼴", IconName::Type),
     (Section::Look, "외관", IconName::LayoutPanelLeft),
     (Section::Session, "세션", IconName::SquareTerminal),
+    (Section::Claude, "Claude 구성", IconName::Settings),
     (Section::Keys, "단축키", IconName::Keyboard),
     (Section::Logs, "로그", IconName::FileText),
     (Section::Data, "데이터", IconName::Database),
@@ -49,6 +51,7 @@ impl Section {
             "look" => Section::Look,
             "logs" => Section::Logs,
             "session" => Section::Session,
+            "claude" => Section::Claude,
             "keys" => Section::Keys,
             "data" => Section::Data,
             _ => Section::Usage,
@@ -67,6 +70,12 @@ pub struct SettingsView {
     key_msg: Option<(&'static str, String)>,
     _rec: Option<Subscription>,
     _subs: Vec<Subscription>,
+    /// Claude 임시 파일 현황 (데이터 화면을 열 때 계산)
+    temp: Option<ssm_core::TempUsage>,
+    /// 계산·비우기 중
+    temp_busy: bool,
+    /// Claude 구성 (처음 열 때 만듦)
+    cfg_view: Option<Entity<crate::claude_config_view::ClaudeConfigView>>,
 }
 
 /// 설정 열기
@@ -92,7 +101,7 @@ impl SettingsView {
         let mut system_fonts = cx.text_system().all_font_names();
         system_fonts.sort_by(|a, b| util::ko_cmp(a, b));
         system_fonts.dedup();
-        Self { shared, section, font_query, system_fonts, recording: None, key_msg: None, _rec: None, _subs: subs }
+        Self { shared, section, font_query, system_fonts, recording: None, key_msg: None, _rec: None, _subs: subs, temp: None, temp_busy: false, cfg_view: None }
     }
 }
 
@@ -145,6 +154,9 @@ impl Render for SettingsView {
                 .when_some(avail, |e, v| e.child(div().text_xs().text_color(pal.accent).child(format!("v{v} 설치 가능"))))
                 .when_some(msg, |e, m| e.child(div().text_xs().text_color(pal.dim).whitespace_normal().child(m))),
         );
+        if self.section == Section::Data && self.temp.is_none() && !self.temp_busy {
+            self.scan_temp(cx);
+        }
         let body = match self.section {
             Section::Usage => self.usage(cx).into_any_element(),
             Section::Accounts => self.accounts(cx).into_any_element(),
@@ -152,6 +164,10 @@ impl Render for SettingsView {
             Section::Fonts => self.fonts(cx).into_any_element(),
             Section::Look => self.look(cx).into_any_element(),
             Section::Session => self.session(cx).into_any_element(),
+            Section::Claude => {
+                let shared = self.shared.clone();
+                self.cfg_view.get_or_insert_with(|| cx.new(|cx| crate::claude_config_view::ClaudeConfigView::new(shared, None, cx))).clone().into_any_element()
+            }
             Section::Keys => self.keys(cx).into_any_element(),
             Section::Logs => self.logs(cx).into_any_element(),
             Section::Data => self.data(cx).into_any_element(),
@@ -948,6 +964,74 @@ impl SettingsView {
             )
     }
 
+    /// 임시 파일 현황 다시 계산 (백그라운드)
+    fn scan_temp(&mut self, cx: &mut Context<Self>) {
+        self.temp_busy = true;
+        let paths = self.shared.read(cx).paths.clone();
+        let task = cx.background_executor().spawn(async move { paths.temp_usage() });
+        cx.spawn(async move |this, cx| {
+            let u = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.temp = Some(u);
+                this.temp_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 끝난 세션 임시 파일 비우기 (백그라운드), 끝나면 결과 알림
+    fn clean_temp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.temp_busy = true;
+        cx.notify();
+        let paths = self.shared.read(cx).paths.clone();
+        let task = cx.background_executor().spawn(async move { paths.clean_temp() });
+        let handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let r = task.await;
+            let mut msg = format!("세션 {}개, {}를 비웠습니다.", r.removed_count, fmt_bytes(r.freed_bytes));
+            if r.failed_count > 0 {
+                msg.push_str(&format!("
+다른 프로그램이 쓰고 있어 {}개는 일부 남았습니다.", r.failed_count));
+            }
+            let _ = this.update(cx, |this, cx| this.scan_temp(cx));
+            let _ = handle.update(cx, |_, window, cx| dialogs::alert(window, cx, &msg));
+        })
+        .detach();
+    }
+
+    fn temp_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = self.shared.read(cx);
+        let pal = s.pal;
+        let dir = ssm_core::claude_temp_dir();
+        let d1 = dir.clone();
+        let summary = match (&self.temp, self.temp_busy) {
+            (_, true) => "계산 중…".to_string(),
+            (Some(u), _) => format!("전체 {} · 비울 수 있는 것 {} (세션 {}개)", fmt_bytes(u.total_bytes), fmt_bytes(u.removable_bytes), u.removable_count),
+            (None, _) => String::new(),
+        };
+        let can_clean = !self.temp_busy && self.temp.as_ref().is_some_and(|u| u.removable_count > 0);
+        let n = self.temp.as_ref().map_or(0, |u| u.removable_count);
+        card(pal)
+            .child(heading("Claude 임시 파일", None, pal))
+            .child(div().text_xs().font_family(s.prefs.term_font.clone()).child(dir.to_string_lossy().to_string()))
+            .child(div().text_sm().child(summary))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Button::new("temp-open").label("폴더 열기").small().on_click(move |_, _, _| {
+                        let _ = ssm_core::open_path_in_os(&d1);
+                    }))
+                    .child(Button::new("temp-rescan").label("다시 계산").small().disabled(self.temp_busy).on_click(cx.listener(|this, _, _, cx| this.scan_temp(cx))))
+                    .child(Button::new("temp-clean").danger().label("끝난 세션 비우기").small().disabled(!can_clean).on_click(cx.listener(move |_, _, window, cx| {
+                        let view = cx.entity();
+                        dialogs::confirm(window, cx, "임시 파일 비우기", &format!("끝난 세션 {n}개의 임시 파일을 지울까요?"), "비우기", true, move |window, cx| {
+                            view.update(cx, |this, cx| this.clean_temp(window, cx));
+                        });
+                    }))),
+            )
+    }
+
     // ───────── 데이터 ─────────
     fn data(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.shared.read(cx);
@@ -956,6 +1040,8 @@ impl SettingsView {
         let shared = self.shared.clone();
         let (s1, s2) = (shared.clone(), shared.clone());
         let cd = claude_dir.clone();
+        let temp = self.temp_card(cx);
+        let s = self.shared.read(cx);
         v_flex()
             .gap_3()
             .child(
@@ -1017,6 +1103,19 @@ impl SettingsView {
                             })),
                     ),
             )
+            .child(temp)
+    }
+}
+
+/// 바이트를 KB·MB·GB 로
+fn fmt_bytes(b: u64) -> String {
+    let b = b as f64;
+    if b >= 1e9 {
+        format!("{:.1} GB", b / 1e9)
+    } else if b >= 1e6 {
+        format!("{:.0} MB", b / 1e6)
+    } else {
+        format!("{:.0} KB", b / 1e3)
     }
 }
 

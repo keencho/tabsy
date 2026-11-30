@@ -163,6 +163,12 @@ pub fn run(ws: &WeakEntity<Workspace>, line: &str, window: &mut Window, cx: &mut
             let shared = ws.read(cx).shared.clone();
             crate::settings::open_at(shared, crate::settings::Section::from_name(rest.trim()), window, cx);
         }
+        // 프로젝트 구성 창 (cfg <폴더>)
+        "cfg" => {
+            let Some(ws) = ws.upgrade() else { return "없음".into() };
+            let shared = ws.read(cx).shared.clone();
+            crate::claude_config_view::open_for_project(shared, std::path::PathBuf::from(rest.trim()), window, cx);
+        }
         // 테마만 잠깐 바꿈 (config.json 저장 안 함)
         "theme-temp" => {
             let Some(w) = ws.upgrade() else { return "없음".into() };
