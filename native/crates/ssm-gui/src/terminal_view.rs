@@ -682,9 +682,8 @@ impl TerminalView {
                 }
                 let run = text_run(&s, if c.bold { &bold_font } else { &font }, c.fg, c.underline, c.strike);
                 let fsize = if c.wide { size * wide_scale } else { size };
-                let line = ts.shape_line(s.into(), fsize, &[run], None);
-                let gx = if c.wide { x + ((w - line.width) / 2.0).max(px(0.0)) } else { x };
-                let _ = line.paint(point(gx, y + dy), rh, TextAlign::Left, None, window, cx);
+                let (line, gx, gy) = shape_in_cell(&ts, s, fsize, rh, run, x, w, px(self.look.letter_spacing), c.wide);
+                let _ = line.paint(point(gx, y + dy + gy), rh, TextAlign::Left, None, window, cx);
                 i += 1;
             }
         }
@@ -727,9 +726,8 @@ impl TerminalView {
                         if cur.ch != ' ' {
                             let s = cur.ch.to_string();
                             let run = text_run(&s, &font, th.cursor_text, false, false);
-                            let line = ts.shape_line(s.into(), size, &[run], if cur.wide { None } else { Some(cw) });
-                            let gx = if cur.wide { x + ((w - line.width) / 2.0).max(px(0.0)) } else { x };
-                            let _ = line.paint(point(gx, y + dy), rh, TextAlign::Left, None, window, cx);
+                            let (line, gx, gy) = shape_in_cell(&ts, s, size, rh, run, x, w, px(self.look.letter_spacing), cur.wide);
+                            let _ = line.paint(point(gx, y + dy + gy), rh, TextAlign::Left, None, window, cx);
                         }
                     }
                 }
@@ -745,6 +743,68 @@ impl TerminalView {
             window.paint_quad(fill(thumb, fg.opacity(if active { 0.45 } else { 0.22 })).corner_radii(px(SB_W / 2.0)));
         }
     }
+}
+
+/// 칸 하나(넓은 글자는 두 칸) 안에 들어가게 모양을 잡고, 그릴 x 를 돌려준다.
+/// 한글 글꼴(나눔고딕코딩·D2Coding 등)은 ▲▼○※ 같은 기호를 두 칸 폭으로 그리는데
+/// 터미널·Claude Code 는 한 칸으로 셈 → 그대로 그리면 옆 칸 글자를 덮으므로 칸 폭에 맞게 줄인다.
+/// 한글 글꼴이 두 칸으로 그리는 기호를 대신 그릴 글꼴 (앱에 내장)
+const NARROW_SYMBOL_FONTS: &[&str] = &["Cascadia Code", "JetBrains Mono"];
+
+/// 돌려주는 값: (모양, 그릴 x, 세로 보정). 세로 보정은 줄인 기호를 숫자 높이 가운데에 맞추려고 더하는 값
+#[allow(clippy::too_many_arguments)]
+fn shape_in_cell(ts: &WindowTextSystem, s: String, size: Pixels, rh: Pixels, run: TextRun, x: Pixels, w: Pixels, gap: Pixels, wide: bool) -> (ShapedLine, Pixels, Pixels) {
+    let line = ts.shape_line(s.clone().into(), size, &[run.clone()], None);
+    if wide {
+        let gx = x + ((w - line.width) / 2.0).max(px(0.0));
+        return (line, gx, px(0.0));
+    }
+    // 자간(gap)만큼은 비워 둬야 옆 글자와 붙지 않음
+    let fit = (w - gap).max(w * 0.5);
+    if line.width <= fit + px(0.5) {
+        return (line, x, px(0.0));
+    }
+    let shrink = |line: &ShapedLine, run: TextRun| {
+        let fitted = ts.shape_line(s.clone().into(), size * (fit / line.width), &[run], None);
+        let gx = x + ((w - fitted.width) / 2.0).max(px(0.0));
+        (fitted, gx, px(0.0))
+    };
+    // 한 글자(▲ 등)만 잉크 크기로 맞춤. 여러 글자(결합 문자 등)는 폭에 맞춰 줄이기만
+    let mut chars = s.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return shrink(&line, run);
+    };
+    // 잉크를 칸 안에 양옆 0.5px 씩만 남기고 채움. 옆 숫자·영문은 글꼴 안에 좌우 여백이 있어 이 정도면 안 붙음
+    // (▲ 같은 기호는 글꼴 안 여백이 거의 없어 칸 폭 그대로 그리면 붙고, 여백을 크게 잡으면 너무 작아짐)
+    let ink_room = w - px(1.0);
+    let mut best: Option<(f32, TextRun, Bounds<Pixels>)> = None;
+    let candidates = std::iter::once(run.font.clone())
+        .chain(NARROW_SYMBOL_FONTS.iter().map(|f| Font { family: (*f).into(), fallbacks: None, ..run.font.clone() }));
+    for font in candidates {
+        let id = ts.resolve_font(&font);
+        let Ok(ink) = ts.typographic_bounds(id, size, c) else { continue };
+        if ink.size.width <= px(0.0) {
+            continue;
+        }
+        // 놓는 자리는 잉크 기준이라 글꼴의 글자 폭(advance)은 따지지 않음
+        let scale = (ink_room / ink.size.width).min(1.0);
+        if best.as_ref().map_or(true, |b| scale > b.0) {
+            best = Some((scale, TextRun { font, ..run.clone() }, ink));
+        }
+    }
+    let Some((scale, r, ink)) = best else {
+        return shrink(&line, run);
+    };
+    let fitted = ts.shape_line(s.into(), size * scale, &[r], None);
+    // 가로: 잉크 가운데를 칸 가운데에
+    let gx = x + w / 2.0 - (ink.origin.x + ink.size.width / 2.0) * scale;
+    // 세로: 줄이면 바닥선 쪽으로 내려앉음 → 잉크 가운데를 원래 글꼴 대문자 높이 가운데에
+    // (typographic_bounds 의 y 는 바닥선에서 위로 잰 값)
+    let baseline = |l: &ShapedLine| (rh - l.ascent - l.descent) / 2.0 + l.ascent;
+    let cap = ts.cap_height(ts.resolve_font(&run.font), size);
+    let want = baseline(&line) - cap / 2.0;
+    let got = baseline(&fitted) - (ink.origin.y + ink.size.height / 2.0) * scale;
+    (fitted, gx, want - got)
 }
 
 fn text_run(text: &str, font: &Font, fg: Rgb8, underline: bool, strike: bool) -> TextRun {
