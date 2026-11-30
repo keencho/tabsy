@@ -426,7 +426,8 @@ impl Workspace {
         let Some((mut spec, title)) = self.shared.read(cx).resume_spec(sid, None, None) else { return };
         spec.args.push("--fork-session".into());
         let nw = self.new_window(cx);
-        self.open(spec, title, nw, window, cx);
+        // 원래 세션 탭과 이름이 같아 헷갈리지 않게
+        self.open(spec, format!("{title} (갈래)"), nw, window, cx);
     }
 
     /// 다른 권한 모드로 재개
@@ -637,7 +638,11 @@ impl Workspace {
             for p in &mut t.panes {
                 let Some(sid) = p.launch.session_id.as_deref().filter(|_| p.launch.is_claude()) else { continue };
                 let Some(x) = s.session(sid) else { continue };
-                let want = s.tab_title(Some(sid), &x.project_path, &x.project_folder);
+                let mut want = s.tab_title(Some(sid), &x.project_path, &x.project_folder);
+                // 갈래치기한 탭은 원래 세션과 이름이 같아서 표시를 계속 붙여 둠
+                if p.launch.args.iter().any(|a| a == "--fork-session") {
+                    want.push_str(" (갈래)");
+                }
                 if p.base_title != want {
                     if p.title == p.base_title {
                         p.title = want.clone();
