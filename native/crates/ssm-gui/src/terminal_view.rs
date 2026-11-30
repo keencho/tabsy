@@ -634,10 +634,32 @@ impl TerminalView {
                     col += 1;
                     j += 1;
                 }
-                if !text.trim().is_empty() {
+                if !text.trim().is_empty() && self.look.letter_spacing == 0.0 {
                     let run = text_run(&text, if c.bold { &bold_font } else { &font }, c.fg, c.underline, c.strike);
                     let line = ts.shape_line(text.into(), size, &[run], Some(cw));
                     let _ = line.paint(point(x, y + dy), rh, TextAlign::Left, None, window, cx);
+                } else if !text.trim().is_empty() {
+                    // 자간이 있으면 한 글자씩 칸 위치에 직접 놓음.
+                    // force_width 는 원래 위치와 1px 넘게 어긋난 글자만 칸에 맞춰서, 덩어리 앞쪽 2~3글자는 좁게 붙고 그 뒤에서 튐
+                    // → 선택·색이 바뀌어 덩어리가 갈라질 때마다 글자가 흔들려 보였음
+                    let f = if c.bold { &bold_font } else { &font };
+                    let n = text.chars().count();
+                    for (k, chr) in text.chars().enumerate() {
+                        if chr == ' ' {
+                            continue;
+                        }
+                        let s = chr.to_string();
+                        let run = text_run(&s, f, c.fg, false, false);
+                        let line = ts.shape_line(s.into(), size, &[run], None);
+                        let _ = line.paint(point(x + cw * k as f32, y + dy), rh, TextAlign::Left, None, window, cx);
+                    }
+                    let color = hsla(c.fg);
+                    if c.underline {
+                        window.paint_quad(fill(Bounds::new(point(x, y + ch - px(1.5)), size2(cw * n as f32, px(1.0))), color));
+                    }
+                    if c.strike {
+                        window.paint_quad(fill(Bounds::new(point(x, (y + ch / 2.0).floor()), size2(cw * n as f32, px(1.0))), color));
+                    }
                 }
                 i = j.max(i + 1);
             } else {
