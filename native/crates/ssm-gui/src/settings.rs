@@ -695,6 +695,16 @@ impl SettingsView {
             .child(nsw("n-dots", "탭 상태 점 (작업 중 파랑 · 권한 요청 주황 · 완료 초록)", p.notify_dots, false, |p, v| p.notify_dots = v))
             .child(nsw("n-badge", "작업 표시줄 뱃지와 창 제목 숫자", p.notify_badge, !p.notify_dots, |p, v| p.notify_badge = v))
             .child(nsw("n-flash", "창이 뒤에 있을 때 작업 표시줄 깜빡임", p.notify_flash, !p.notify_dots, |p, v| p.notify_flash = v))
+            .child({
+                let shared = self.shared.clone();
+                let n = { let (a, b) = s.attention(); a + b };
+                h_flex().child(Button::new("clear-attention").label(format!("알림 표시 모두 지우기 ({n})")).small().disabled(n == 0).on_click(move |_, _, cx| {
+                    shared.update(cx, |s, cx| {
+                        s.clear_attention();
+                        cx.notify();
+                    })
+                }))
+            })
             .child(div().text_xs().text_color(pal.dim).child("점을 끄면 뱃지와 깜빡임도 같이 꺼집니다. Tabsy 가 연 세션에만 나옵니다."));
         v_flex()
             .gap_3()

@@ -415,6 +415,8 @@ impl Shared {
     pub fn unregister_pane(&mut self, pane_id: &str) {
         self.tracked.remove(pane_id);
         self.probes.remove(pane_id);
+        // 닫힌 pane 의 권한 요청·완료 표시도 지움 (안 지우면 작업 표시줄 뱃지에 계속 남음)
+        self.pane_status.remove(pane_id);
     }
 
     /// 열렸지만 아직 목록에 없는 세션 (첫 메시지 전) → 사이드바 임시 행 (옛 앱 v1.2.7)
@@ -667,6 +669,11 @@ impl Shared {
             }
         }
         (perm, done)
+    }
+
+    /// 권한 요청·완료·입력 대기 표시를 모두 지움 (설정의 수동 초기화). 작업 중 표시는 남김
+    pub fn clear_attention(&mut self) {
+        self.pane_status.retain(|_, st| matches!(st.state, HookState::Working));
     }
 
     /// 사용자가 pane 에 키를 눌렀으면: 권한 요청은 답한 것으로 보고 다시 작업 중

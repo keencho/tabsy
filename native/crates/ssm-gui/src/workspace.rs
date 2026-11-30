@@ -732,7 +732,11 @@ impl Workspace {
         for t in &self.tabs {
             for p in &t.panes {
                 p.view.update(cx, |v, _| v.term.kill());
-                self.shared.update(cx, |s, _| s.forget_open(&p.id));
+                self.shared.update(cx, |s, cx| {
+                    s.forget_open(&p.id);
+                    s.pane_status.remove(&p.id);
+                    cx.notify();
+                });
             }
         }
     }
