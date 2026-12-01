@@ -32,6 +32,31 @@ struct Node {
     sessions: Vec<SessionInfo>,
     /// 고정한 프로젝트 (세션이 없어도 남음). 묶음 노드는 false
     pinned: bool,
+    /// 최상위 폴더 노드. `sessions` 는 그 폴더에서 바로 연 세션, `children` 은 하위 폴더 프로젝트
+    is_root: bool,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn project(key: String, name: String, folder: &str, path: &str, pinned: bool) -> Self {
+        Node { key, name, sub: None, is_group: false, label: None, folder: folder.to_string(), path: path.to_string(), members: vec![], sessions: vec![], pinned, is_root: false, children: vec![] }
+    }
+
+    fn total(&self) -> usize {
+        self.sessions.len() + self.children.iter().map(|c| c.sessions.len()).sum::<usize>()
+    }
+}
+
+fn root_key(path: &str) -> String {
+    format!("__root__:{}", ssm_core::norm_path(path))
+}
+
+/// 프로젝트가 들어갈 최상위 폴더와 상대 경로. 직접 붙인 프로젝트 라벨이 있으면 라벨 묶음이 우선이라 None
+fn root_of<'a>(s: &'a Shared, folder: &str, path: &str) -> Option<(&'a str, String)> {
+    if s.project_label(folder).is_some_and(|l| !l.is_empty()) {
+        return None;
+    }
+    ssm_core::nearest_root(path, &s.data.roots)
 }
 
 fn matches(s: &Shared, x: &SessionInfo, q: &str) -> bool {
@@ -43,7 +68,15 @@ fn matches(s: &Shared, x: &SessionInfo, q: &str) -> bool {
 }
 
 fn in_project(ws: &Workspace, s: &Shared, x: &SessionInfo) -> bool {
-    ws.project_filter.as_ref().is_none_or(|l| s.project_label(&x.project_folder) == Some(l))
+    in_scope(ws, s, &x.project_folder, &x.project_path)
+}
+
+/// 위쪽 칩(프로젝트 라벨·최상위 폴더) 거르기
+fn in_scope(ws: &Workspace, s: &Shared, folder: &str, path: &str) -> bool {
+    if let Some(r) = &ws.root_filter {
+        return root_of(s, folder, path).is_some_and(|(x, _)| ssm_core::norm_path(x) == ssm_core::norm_path(r));
+    }
+    ws.project_filter.as_ref().is_none_or(|l| s.project_label(folder) == Some(l))
 }
 
 fn in_tag(ws: &Workspace, x: &SessionInfo) -> bool {
@@ -55,7 +88,80 @@ fn in_tag(ws: &Workspace, x: &SessionInfo) -> bool {
 }
 
 /// `pins`: 세션이 없어도 보일 고정 프로젝트 (검색·태그 필터 중이면 비움)
-fn build_nodes(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProject]) -> Vec<Node> {
+/// `roots`: 보일 최상위 폴더 (검색·태그 필터 중이면 걸린 세션이 있는 것만 남김)
+fn build_nodes(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProject], roots: &[String], prune_roots: bool) -> Vec<Node> {
+    // 최상위 폴더 아래 것은 먼저 떼어 냄
+    let mut root_nodes: Vec<Node> = roots
+        .iter()
+        .map(|r| {
+            let mut n = Node::project(root_key(r), util::last_segment(r), &ssm_core::sessions::encode_path_to_folder(r), r, false);
+            n.is_root = true;
+            n
+        })
+        .collect();
+    let mut rest = Vec::new();
+    for x in list {
+        match root_of(s, &x.project_folder, &x.project_path) {
+            Some((r, rel)) => {
+                if let Some(n) = root_nodes.iter_mut().find(|n| n.key == root_key(r)) {
+                    root_child(n, &x.project_folder, &x.project_path, rel, s).sessions.push(x);
+                }
+            }
+            None => rest.push(x),
+        }
+    }
+    let mut rest_pins = Vec::new();
+    for p in pins {
+        match root_of(s, &p.folder, &p.path) {
+            Some((r, rel)) => {
+                if let Some(n) = root_nodes.iter_mut().find(|n| n.key == root_key(r)) {
+                    root_child(n, &p.folder, &p.path, rel, s);
+                }
+            }
+            None => rest_pins.push(p.clone()),
+        }
+    }
+    if prune_roots {
+        root_nodes.retain(|n| n.total() > 0);
+    }
+    for n in &mut root_nodes {
+        ssm_core::sort_sessions_by_modified(&mut n.sessions);
+        for c in &mut n.children {
+            ssm_core::sort_sessions_by_modified(&mut c.sessions);
+        }
+        n.children.sort_by(|a, b| util::ko_cmp(&a.name, &b.name));
+        if let Some(order) = s.prefs.child_order.get(&n.key) {
+            n.children.sort_by_key(|c| order.iter().position(|k| *k == c.key).unwrap_or(usize::MAX));
+        }
+    }
+    root_nodes.sort_by(|a, b| util::ko_cmp(&a.name, &b.name));
+    let mut nodes = root_nodes;
+    nodes.extend(build_flat(s, rest, &rest_pins));
+    // 끌어서 정한 순서가 먼저, 나머지는 기본 순서 그대로 뒤에
+    let order = &s.prefs.project_order;
+    nodes.sort_by_key(|n| order.iter().position(|k| *k == n.key).unwrap_or(usize::MAX));
+    nodes
+}
+
+/// 최상위 노드 안에서 그 폴더 자리: 최상위 폴더 자체면 노드 자신, 아니면 하위 프로젝트 (없으면 만듦)
+fn root_child<'a>(n: &'a mut Node, folder: &str, path: &str, rel: String, s: &Shared) -> &'a mut Node {
+    if rel.is_empty() {
+        return n;
+    }
+    let key = format!("__child__:{folder}");
+    let i = match n.children.iter().position(|c| c.key == key) {
+        Some(i) => i,
+        None => {
+            let pinned = s.data.pinned.iter().any(|p| p.folder == folder);
+            n.children.push(Node::project(key, rel, folder, path, pinned));
+            n.children.len() - 1
+        }
+    };
+    &mut n.children[i]
+}
+
+/// 최상위 폴더 밖: 라벨 묶음과 낱개 프로젝트 (옛 방식)
+fn build_flat(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProject]) -> Vec<Node> {
     // 라벨별 프로젝트: 세션이 남아 있거나 고정한 폴더만 셈 (지운 폴더의 라벨이 남아 '6개 프로젝트' 처럼 부풀지 않게)
     let mut label_members: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let all = s.data.sessions.iter().map(|x| (&x.project_folder, &x.project_path)).chain(s.data.pinned.iter().map(|p| (&p.folder, &p.path)));
@@ -84,7 +190,7 @@ fn build_nodes(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProje
                 None => (util::last_segment(path), None),
             };
             let pinned = !is_group && s.data.pinned.iter().any(|p| p.folder == folder);
-            Node { key: key.clone(), name, sub, is_group, label, folder: folder.to_string(), path: path.to_string(), members, sessions: vec![], pinned }
+            Node { key: key.clone(), name, sub, is_group, label, folder: folder.to_string(), path: path.to_string(), members, sessions: vec![], pinned, is_root: false, children: vec![] }
         });
         key
     };
@@ -102,16 +208,14 @@ fn build_nodes(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProje
         ssm_core::sort_sessions_by_modified(&mut n.sessions);
     }
     nodes.sort_by(|a, b| b.label.is_some().cmp(&a.label.is_some()).then_with(|| util::ko_cmp(&a.name, &b.name)));
-    // 끌어서 정한 순서가 먼저, 나머지는 기본 순서 그대로 뒤에
-    let order = &s.prefs.project_order;
-    nodes.sort_by_key(|n| order.iter().position(|k| *k == n.key).unwrap_or(usize::MAX));
     nodes
 }
 
-/// 끌고 있는 프로젝트 헤더
+/// 끌고 있는 프로젝트 헤더. `parent` = 들어 있는 최상위 키 (맨 위 단이면 None). 같은 단끼리만 옮김
 #[derive(Clone)]
 struct DraggedProject {
     key: String,
+    parent: Option<String>,
     index: usize,
     name: String,
     pal: Pal,
@@ -124,13 +228,22 @@ impl Render for DraggedProject {
     }
 }
 
+/// 순서를 저장할 자리: 맨 위 단이면 `project_order`, 최상위 안이면 `child_order[parent]`
+fn order_of<'a>(s: &'a mut Shared, parent: &Option<String>) -> &'a mut Vec<String> {
+    match parent {
+        None => &mut s.prefs.project_order,
+        Some(p) => s.prefs.child_order.entry(p.clone()).or_default(),
+    }
+}
+
 /// `from` 을 `to` 자리로 옮긴 순서를 저장한다. 지금 안 보이는(필터로 숨은) 프로젝트의 순서는 뒤에 그대로 둔다.
-fn move_project(s: &mut Shared, visible: &[String], from: &str, to: usize) {
+fn move_project(s: &mut Shared, parent: &Option<String>, visible: &[String], from: &str, to: usize) {
     let mut keys: Vec<String> = visible.iter().filter(|k| *k != from).cloned().collect();
     keys.insert(to.min(keys.len()), from.to_string());
-    let rest: Vec<String> = s.prefs.project_order.iter().filter(|k| !keys.contains(k)).cloned().collect();
+    let order = order_of(s, parent);
+    let rest: Vec<String> = order.iter().filter(|k| !keys.contains(k)).cloned().collect();
     keys.extend(rest);
-    s.prefs.project_order = keys;
+    *order = keys;
 }
 
 pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -157,9 +270,15 @@ pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut 
     let pins: Vec<ssm_core::PinnedProject> = if searching || ws.tag_filter.is_some() {
         vec![]
     } else {
-        s.data.pinned.iter().filter(|p| ws.project_filter.as_ref().is_none_or(|l| s.project_label(&p.folder) == Some(l))).cloned().collect()
+        s.data.pinned.iter().filter(|p| in_scope(ws, s, &p.folder, &p.path)).cloned().collect()
     };
-    let nodes = build_nodes(s, filtered, &pins);
+    // 최상위 폴더: 라벨 칩을 골랐으면 숨기고, 최상위 칩을 골랐으면 그것만
+    let roots: Vec<String> = match (&ws.root_filter, &ws.project_filter) {
+        (Some(r), _) => s.data.roots.iter().filter(|x| ssm_core::norm_path(x) == ssm_core::norm_path(r)).cloned().collect(),
+        (None, Some(_)) => vec![],
+        (None, None) => s.data.roots.clone(),
+    };
+    let nodes = build_nodes(s, filtered, &pins, &roots, searching || ws.tag_filter.is_some());
     let load_error = s.data.load_error.clone();
 
     // 트리
@@ -172,18 +291,34 @@ pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut 
         tree = tree.child(note("검색 결과 없음", pal));
     }
     let keys: Rc<Vec<String>> = Rc::new(nodes.iter().map(|n| n.key.clone()).collect());
+    let is_collapsed = |key: &str, cx: &App| shared.read(cx).prefs.collapsed.contains(key) && !searching;
     for (i, node) in nodes.into_iter().enumerate() {
-        let collapsed = shared.read(cx).prefs.collapsed.contains(&node.key) && !searching;
-        tree = tree.child(node_header(&node, i, keys.clone(), &shared, collapsed, pal, cx));
-        if !collapsed {
-            for x in &node.sessions {
-                tree = tree.child(session_row(ws, x, node.is_group, cx));
-            }
-            if node.sessions.is_empty() && !node.is_group {
-                tree = tree.child(empty_pin_row(&node, pal, cx));
-            }
-            tree = tree.child(div().h(px(6.0)));
+        let collapsed = is_collapsed(&node.key, cx);
+        tree = tree.child(node_header(&node, None, i, keys.clone(), &shared, collapsed, pal, cx));
+        if collapsed {
+            continue;
         }
+        // 최상위: 하위 프로젝트들 먼저, 그 폴더에서 바로 연 세션은 아래에 (하위 프로젝트와 같은 들여쓰기)
+        let child_keys: Rc<Vec<String>> = Rc::new(node.children.iter().map(|c| c.key.clone()).collect());
+        for (j, c) in node.children.iter().enumerate() {
+            let cc = is_collapsed(&c.key, cx);
+            tree = tree.child(node_header(c, Some(node.key.clone()), j, child_keys.clone(), &shared, cc, pal, cx));
+            if !cc {
+                for x in &c.sessions {
+                    tree = tree.child(session_row(ws, x, false, CHILD_INDENT, cx));
+                }
+                if c.sessions.is_empty() {
+                    tree = tree.child(empty_pin_row(c, CHILD_INDENT, pal, cx));
+                }
+            }
+        }
+        for x in &node.sessions {
+            tree = tree.child(session_row(ws, x, node.is_group, ROW_INDENT, cx));
+        }
+        if node.sessions.is_empty() && !node.is_group && node.children.is_empty() {
+            tree = tree.child(empty_pin_row(&node, ROW_INDENT, pal, cx));
+        }
+        tree = tree.child(div().h(px(6.0)));
     }
 
     let search = ws.search.clone();
@@ -279,19 +414,24 @@ trait Pipe: Sized {
 }
 impl<T> Pipe for T {}
 
+/// 세션 줄 들여쓰기: 맨 위 단 프로젝트 안 / 최상위 폴더의 하위 프로젝트 안
+const ROW_INDENT: f32 = 26.0;
+const CHILD_INDENT: f32 = 44.0;
+
 /// 순서 메뉴: 위로·아래로 이동 (끌기 대신 쓸 수 있게) + 기본 순서로
-fn order_items(menu: PopupMenu, ws: &WeakEntity<Workspace>, keys: &Rc<Vec<String>>, index: usize, has_order: bool) -> PopupMenu {
+fn order_items(menu: PopupMenu, ws: &WeakEntity<Workspace>, parent: &Option<String>, keys: &Rc<Vec<String>>, index: usize, has_order: bool) -> PopupMenu {
     let step = |label: &str, icon: IconName, to: Option<usize>| {
-        let (ws, keys) = (ws.clone(), keys.clone());
+        let (ws, keys, parent) = (ws.clone(), keys.clone(), parent.clone());
         let from = keys.get(index).cloned().unwrap_or_default();
         PopupMenuItem::new(label.to_string()).icon(icon).disabled(to.is_none()).on_click(move |_, _, cx| {
             let Some(to) = to else { return };
             with_shared(&ws, cx, |s, cx| {
-                move_project(s, &keys, &from, to);
+                move_project(s, &parent, &keys, &from, to);
                 cx.notify();
             });
         })
     };
+    let parent = parent.clone();
     let up = index.checked_sub(1);
     let down = Some(index + 1).filter(|i| *i < keys.len());
     let ws = ws.clone();
@@ -300,7 +440,7 @@ fn order_items(menu: PopupMenu, ws: &WeakEntity<Workspace>, keys: &Rc<Vec<String
         .when(has_order, |m| {
             m.item(PopupMenuItem::new("기본 순서로").icon(IconName::RotateCcw).on_click(move |_, _, cx| {
                 with_shared(&ws, cx, |s, cx| {
-                    s.prefs.project_order.clear();
+                    order_of(s, &parent).clear();
                     cx.notify();
                 });
             }))
@@ -308,12 +448,12 @@ fn order_items(menu: PopupMenu, ws: &WeakEntity<Workspace>, keys: &Rc<Vec<String
 }
 
 /// 세션이 없는 고정 프로젝트 아래: 누르면 새 세션
-fn empty_pin_row(node: &Node, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn empty_pin_row(node: &Node, indent: f32, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
     let (path, folder) = (node.path.clone(), node.folder.clone());
     h_flex()
         .id(SharedString::from(format!("pin-new-{}", node.key)))
         .h(px(28.0))
-        .pl(px(26.0))
+        .pl(px(indent))
         .pr_2()
         .gap_1p5()
         .rounded_md()
@@ -385,26 +525,44 @@ fn chips(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let mut tags: Vec<(String, usize)> = tags.into_iter().collect();
     tags.sort_by(|a, b| util::ko_cmp(&a.0, &b.0));
 
+    let mut roots = s.data.roots.clone();
+    roots.sort_by(|a, b| util::ko_cmp(&util::last_segment(a), &util::last_segment(b)));
+
     let mut col = v_flex().px_3().pb_2().gap_1p5();
-    if groups.is_empty() && tags.is_empty() {
+    if groups.is_empty() && roots.is_empty() && tags.is_empty() {
         return col.child(div().text_xs().text_color(pal.dim).child("라벨이 없습니다"));
     }
-    if !groups.is_empty() {
+    if !groups.is_empty() || !roots.is_empty() {
         let mut row = h_flex().flex_wrap().gap_1();
-        row = row.child(chip("pf-all".into(), "전체".into(), None, ws.project_filter.is_none(), pal).on_click(cx.listener(|this, _, _, cx| {
+        row = row.child(chip("pf-all".into(), "전체".into(), None, ws.project_filter.is_none() && ws.root_filter.is_none(), pal).on_click(cx.listener(|this, _, _, cx| {
             this.project_filter = None;
+            this.root_filter = None;
             cx.notify();
         })));
+        // 최상위 폴더 칩 (폴더 아이콘) 다음 프로젝트 라벨 칩
+        for r in roots {
+            let active = ws.root_filter.as_ref().is_some_and(|x| ssm_core::norm_path(x) == ssm_core::norm_path(&r));
+            let r2 = r.clone();
+            row = row.child(
+                chip(format!("rf-{r}").into(), util::last_segment(&r), None, active, pal).child(Icon::new(IconName::Folder).xsmall()).flex_row_reverse().on_click(cx.listener(move |this, _, _, cx| {
+                    this.root_filter = if active { None } else { Some(r2.clone()) };
+                    this.project_filter = None;
+                    this.tag_filter = None;
+                    cx.notify();
+                })),
+            );
+        }
         for (l, n) in groups {
             let active = ws.project_filter.as_ref() == Some(&l);
             let l2 = l.clone();
             row = row.child(chip(format!("pf-{l}").into(), l, (n >= 2).then_some(n), active, pal).on_click(cx.listener(move |this, _, _, cx| {
                 this.project_filter = if active { None } else { Some(l2.clone()) };
+                this.root_filter = None;
                 this.tag_filter = None;
                 cx.notify();
             })));
         }
-        col = col.child(div().text_xs().text_color(pal.dim).child("프로젝트 라벨")).child(row);
+        col = col.child(div().text_xs().text_color(pal.dim).child("프로젝트")).child(row);
     }
     let mut row = h_flex().flex_wrap().gap_1();
     row = row.child(chip("tf-all".into(), "전체".into(), None, ws.tag_filter.is_none(), pal).on_click(cx.listener(|this, _, _, cx| {
@@ -427,29 +585,42 @@ fn chips(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     col.child(div().text_xs().text_color(pal.dim).child("세션 태그")).child(row)
 }
 
-fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity<Shared>, collapsed: bool, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
+/// 프로젝트 머리줄. `parent` = 최상위 폴더 안 하위 프로젝트면 그 최상위 키
+#[allow(clippy::too_many_arguments)]
+fn node_header(node: &Node, parent: Option<String>, index: usize, keys: Rc<Vec<String>>, shared: &Entity<Shared>, collapsed: bool, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
     let key = node.key.clone();
-    let drag = DraggedProject { key: node.key.clone(), index, name: node.name.clone(), pal };
-    let has_order = !shared.read(cx).prefs.project_order.is_empty();
+    let is_child = parent.is_some();
+    let drag = DraggedProject { key: node.key.clone(), parent: parent.clone(), index, name: node.name.clone(), pal };
+    let has_order = {
+        let p = &shared.read(cx).prefs;
+        match &parent {
+            None => !p.project_order.is_empty(),
+            Some(r) => p.child_order.get(r).is_some_and(|o| !o.is_empty()),
+        }
+    };
     let menu_keys = keys.clone();
     let ws = cx.entity().downgrade();
-    let (path, folder, label, is_group) = (node.path.clone(), node.folder.clone(), node.label.clone(), node.is_group);
+    let (path, folder, label, is_group, is_root) = (node.path.clone(), node.folder.clone(), node.label.clone(), node.is_group, node.is_root);
     let members = node.members.clone();
     let pinned = node.pinned;
+    let shown_children: Vec<String> = node.children.iter().map(|c| ssm_core::norm_path(&c.path)).collect();
+    let (p_over, p_drop) = (parent.clone(), parent.clone());
     h_flex()
         .id(SharedString::from(format!("grp-{}", node.key)))
         .h(px(30.0))
         .px_2()
+        .when(is_child, |e| e.pl(px(22.0)))
         .gap_1p5()
         .rounded_md()
         .cursor_pointer()
         .hover(|s| s.bg(pal.raised))
         .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall().text_color(pal.dim))
-        .child(div().min_w_0().truncate().text_sm().font_semibold().text_color(if is_group { pal.accent } else { pal.fg }).child(node.name.clone()))
+        .when(is_root, |e| e.child(Icon::new(IconName::Folder).xsmall().text_color(pal.accent)))
+        .child(div().min_w_0().truncate().text_sm().when(!is_child, |e| e.font_semibold()).text_color(if is_group { pal.accent } else { pal.fg }).child(node.name.clone()))
         .when_some(node.sub.clone(), |e, s| e.child(div().min_w_0().truncate().text_xs().text_color(pal.dim).child(s)))
         .child(div().flex_1())
         .when(node.pinned, |e| e.child(Icon::new(IconName::Pin).xsmall().text_color(pal.accent.opacity(0.75))))
-        .child(div().text_xs().text_color(pal.dim).child(node.sessions.len().to_string()))
+        .child(div().text_xs().text_color(pal.dim).child(node.total().to_string()))
         .tooltip({
             let p = node.path.clone();
             move |window, cx| gpui_kit::component::tooltip::Tooltip::new(p.clone()).build(window, cx)
@@ -466,7 +637,9 @@ fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity
         // 끌어서 순서 바꾸기: 위로 끌면 이 프로젝트 앞, 아래로 끌면 뒤에 놓임
         .on_drag(drag, |d: &DraggedProject, _, _, cx| cx.new(|_| d.clone()))
         .drag_over::<DraggedProject>(move |st, d, _, _| {
-            if d.index > index {
+            if d.parent != p_over {
+                st
+            } else if d.index > index {
                 st.rounded_none().border_t_2().border_color(pal.accent)
             } else if d.index < index {
                 st.rounded_none().border_b_2().border_color(pal.accent)
@@ -475,12 +648,12 @@ fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity
             }
         })
         .on_drop(cx.listener(move |this, d: &DraggedProject, _, cx| {
-            if d.index == index {
+            if d.index == index || d.parent != p_drop {
                 return;
             }
-            let (from, keys) = (d.key.clone(), keys.clone());
+            let (from, keys, parent) = (d.key.clone(), keys.clone(), p_drop.clone());
             this.shared.update(cx, |s, cx| {
-                move_project(s, &keys, &from, index);
+                move_project(s, &parent, &keys, &from, index);
                 cx.notify();
             });
         }))
@@ -532,7 +705,7 @@ fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity
                     .submenu("묶음에서 빼기", window, cx, remove)
                     .item(PopupMenuItem::new("묶음 풀기").icon(IconName::Ungroup).on_click(move |_, window, cx| ungroup(&w3, &l3, window, cx)))
                     .separator()
-                    .pipe(|m| order_items(m, &ws, &menu_keys, index, has_order))
+                    .pipe(|m| order_items(m, &ws, &parent, &menu_keys, index, has_order))
                     .separator()
                     .item(PopupMenuItem::new("그룹 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_group(&w2, &l2, window, cx)));
             }
@@ -548,6 +721,7 @@ fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity
             let po = path.clone();
             let (wc, pc) = (ws.clone(), path.clone());
             let (wp, pp, fp) = (ws.clone(), path.clone(), folder.clone());
+            let (wr, pr) = (ws.clone(), path.clone());
             menu.item(new("새 세션 시작", None, false).icon(IconName::Plus))
                 .item(new("새 창에서 새 세션", None, true))
                 .separator()
@@ -566,17 +740,88 @@ fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity
                     });
                 }))
                 .separator()
-                .item(PopupMenuItem::new("프로젝트 라벨 편집").icon(IconName::Tag).on_click(move |_, window, cx| edit_project_label(&wl, &fl, &pl, window, cx)))
-                .item(PopupMenuItem::new(if pinned { "고정 해제" } else { "프로젝트 고정" }).icon(if pinned { IconName::PinOff } else { IconName::Pin }).on_click(move |_, _, cx| {
-                    with_shared(&wp, cx, |s, cx| {
-                        if let Ok(l) = s.paths.set_project_pinned(&fp, &pp, !pinned) {
-                            s.data.pinned = l;
+                .when(!is_root, |m| {
+                    m.item(PopupMenuItem::new("프로젝트 라벨 편집").icon(IconName::Tag).on_click(move |_, window, cx| edit_project_label(&wl, &fl, &pl, window, cx)))
+                        .item(PopupMenuItem::new(if pinned { "고정 해제" } else { "프로젝트 고정" }).icon(if pinned { IconName::PinOff } else { IconName::Pin }).on_click(move |_, _, cx| {
+                            with_shared(&wp, cx, |s, cx| {
+                                if let Ok(l) = s.paths.set_project_pinned(&fp, &pp, !pinned) {
+                                    s.data.pinned = l;
+                                }
+                                cx.notify();
+                            });
+                        }))
+                })
+                .pipe(|m| {
+                    if is_root {
+                        // 하위 폴더 추가: 바로 아래 폴더 중 아직 안 보이는 것 + 다른 폴더 고르기. 고르면 고정
+                        let subs: Vec<String> = std::fs::read_dir(&pr)
+                            .map(|rd| {
+                                rd.flatten()
+                                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                                    .map(|e| e.path().to_string_lossy().to_string())
+                                    .filter(|p| !util::last_segment(p).starts_with('.') && !shown_children.contains(&ssm_core::norm_path(p)))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut subs = subs;
+                        subs.sort_by(|a, b| util::ko_cmp(&util::last_segment(a), &util::last_segment(b)));
+                        let (wa, root) = (wr.clone(), pr.clone());
+                        let add = move |mut sm: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                            for p in &subs {
+                                let (wa, p2) = (wa.clone(), p.clone());
+                                sm = sm.item(PopupMenuItem::new(util::last_segment(p)).icon(IconName::Folder).on_click(move |_, _, cx| {
+                                    with_shared(&wa, cx, |s, cx| {
+                                        pin_folder(s, &p2);
+                                        cx.notify();
+                                    });
+                                }));
+                            }
+                            let (wa, root) = (wa.clone(), root.clone());
+                            sm.when(!subs.is_empty(), |m| m.separator()).item(PopupMenuItem::new("다른 폴더 선택…").icon(IconName::FolderOpen).on_click(move |_, _, cx| {
+                                let Some(ws) = wa.upgrade() else { return };
+                                let shared = ws.read(cx).shared.clone();
+                                let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(format!("'{}' 안에 넣을 폴더 선택", util::last_segment(&root)).into()) });
+                                cx.spawn(async move |cx| {
+                                    let Ok(Ok(Some(paths))) = rx.await else { return };
+                                    let Some(d) = paths.into_iter().next() else { return };
+                                    shared.update(cx, |s, cx| {
+                                        pin_folder(s, &d.to_string_lossy());
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }))
+                        };
+                        let wr2 = wr.clone();
+                        return m.submenu_with_icon(Some(Icon::new(IconName::Plus)), "하위 폴더 추가", window, cx, add).item(PopupMenuItem::new("최상위 해제").icon(IconName::Folder).on_click(move |_, _, cx| {
+                            with_shared(&wr2, cx, |s, cx| {
+                                set_root(s, &pr, false);
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    // 이 폴더와 그 위 폴더들 중에서 고름 (드라이브 바로 아래까지, 이미 지정한 것은 뺌)
+                    let roots = read_shared(&wr, cx, |s| s.data.roots.clone()).unwrap_or_default();
+                    let picks: Vec<String> = ancestors(&pr).into_iter().filter(|a| !roots.iter().any(|r| ssm_core::norm_path(r) == ssm_core::norm_path(a))).collect();
+                    if picks.is_empty() {
+                        return m;
+                    }
+                    let wr = wr.clone();
+                    m.submenu_with_icon(Some(Icon::new(IconName::Folder)), "최상위 폴더로 지정", window, cx, move |mut sm, _, _| {
+                        for a in &picks {
+                            let (wr, a2) = (wr.clone(), a.clone());
+                            sm = sm.item(PopupMenuItem::new(a.clone()).on_click(move |_, _, cx| {
+                                with_shared(&wr, cx, |s, cx| {
+                                    set_root(s, &a2, true);
+                                    cx.notify();
+                                });
+                            }));
                         }
-                        cx.notify();
-                    });
-                }))
+                        sm
+                    })
+                })
                 .separator()
-                .pipe(|m| order_items(m, &ws, &menu_keys, index, has_order))
+                .pipe(|m| order_items(m, &ws, &parent, &menu_keys, index, has_order))
                 .separator()
                 .item(PopupMenuItem::new("폴더 열기").icon(IconName::FolderOpen).on_click(move |_, _, _| {
                     let _ = ssm_core::open_path_in_os(std::path::Path::new(&po));
@@ -586,15 +831,41 @@ fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity
                     let shared = this.read(cx).shared.clone();
                     crate::claude_config_view::open_for_project(shared, std::path::PathBuf::from(&pc), window, cx);
                 }))
-                .separator()
-                .item(PopupMenuItem::new("프로젝트 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_project(&wd, &fd, &pd, window, cx)))
+                .when(!is_root, |m| m.separator().item(PopupMenuItem::new("프로젝트 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_project(&wd, &fd, &pd, window, cx))))
         })
 }
 
-fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Context<Workspace>) -> AnyElement {
+/// `D:\a\b\c` → [`D:\a\b\c`, `D:\a\b`, `D:\a`] (드라이브 루트는 뺌)
+fn ancestors(path: &str) -> Vec<String> {
+    let segs: Vec<&str> = path.split(['\\', '/']).filter(|x| !x.is_empty()).collect();
+    (2..=segs.len()).rev().map(|n| segs[..n].join("\\")).collect()
+}
+
+/// 세션 없이 폴더를 고정해 사이드바에 띄움
+fn pin_folder(s: &mut Shared, path: &str) {
+    let path = path.trim_end_matches(['\\', '/']);
+    let folder = ssm_core::sessions::encode_path_to_folder(path);
+    if let Ok(l) = s.paths.set_project_pinned(&folder, path, true) {
+        s.data.pinned = l;
+    }
+}
+
+/// 최상위 폴더 지정·해제 (설정 화면에서도 씀)
+pub fn set_root(s: &mut Shared, path: &str, on: bool) {
+    if let Ok(l) = s.paths.set_project_root(path, on) {
+        s.data.roots = l;
+    }
+    if !on {
+        let k = root_key(path);
+        s.prefs.child_order.remove(&k);
+        s.prefs.project_order.retain(|x| *x != k);
+    }
+}
+
+fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx: &mut Context<Workspace>) -> AnyElement {
     let s = ws.shared.read(cx);
     if x.message_count == 0 && x.first_prompt.is_empty() && s.session(&x.session_id).is_none() {
-        return pending_row(ws, x, path_hint, cx).into_any_element();
+        return pending_row(ws, x, path_hint, indent, cx).into_any_element();
     }
     let pal = s.pal;
     let fav = s.data.favorites.contains(&x.session_id);
@@ -640,7 +911,7 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Contex
     let wsw = cx.entity().downgrade();
     v_flex()
         .id(SharedString::from(format!("s-{sid}")))
-        .pl(px(26.0))
+        .pl(px(indent))
         .pr_2()
         .py_1()
         .gap_0p5()
@@ -724,7 +995,7 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Contex
 }
 
 /// 대화 전 세션 임시 행 (옛 앱 v1.2.7): 디스크엔 아무것도 안 씀
-fn pending_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn pending_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx: &mut Context<Workspace>) -> impl IntoElement {
     let s = ws.shared.read(cx);
     let pal = s.pal;
     let is_active = s.active_session.as_deref() == Some(x.session_id.as_str());
@@ -738,7 +1009,7 @@ fn pending_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, cx: &mut Contex
     }
     v_flex()
         .id(SharedString::from(format!("p-{sid}")))
-        .pl(px(26.0))
+        .pl(px(indent))
         .pr_2()
         .py_1()
         .gap_0p5()

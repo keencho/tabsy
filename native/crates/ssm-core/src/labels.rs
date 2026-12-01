@@ -66,6 +66,25 @@ pub struct PinnedProject {
     pub path: String,
 }
 
+/// 경로 비교용: 소문자, `/` → `\`, 끝 구분자 제거 (Windows 기준)
+pub fn norm_path(p: &str) -> String {
+    p.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+/// `path` 가 속한 가장 가까운 최상위 폴더와, 그 안에서의 상대 경로 (`path` 자체가 최상위면 빈 문자열).
+pub fn nearest_root<'a>(path: &str, roots: &'a [String]) -> Option<(&'a str, String)> {
+    let segs: Vec<&str> = path.split(['\\', '/']).filter(|x| !x.is_empty()).collect();
+    roots
+        .iter()
+        .filter_map(|r| {
+            let rs: Vec<&str> = r.split(['\\', '/']).filter(|x| !x.is_empty()).collect();
+            let under = rs.len() <= segs.len() && rs.iter().zip(&segs).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+            under.then(|| (r.as_str(), rs.len(), segs[rs.len()..].join("\\")))
+        })
+        .max_by_key(|(_, n, _)| *n)
+        .map(|(r, _, rel)| (r, rel))
+}
+
 /// 메타데이터 파일 경로들 (설정 > 데이터 화면 표시용).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MetadataPaths {
@@ -230,6 +249,25 @@ impl Paths {
         Ok(list)
     }
 
+    // --- 최상위 폴더 ---
+
+    /// `project-roots.json` `["D:\workspace\keencho", …]`. 사이드바에서 하위 폴더 프로젝트를 묶는 부모 폴더.
+    pub fn load_project_roots(&self) -> Vec<String> {
+        read_json(&self.project_roots_file()).unwrap_or_default()
+    }
+
+    /// 최상위 폴더 지정을 켜거나 끄고 새 목록을 돌려준다.
+    pub fn set_project_root(&self, path: &str, on: bool) -> Result<Vec<String>, String> {
+        let mut list = self.load_project_roots();
+        let key = norm_path(path);
+        list.retain(|p| norm_path(p) != key);
+        if on {
+            list.push(path.trim_end_matches(['\\', '/']).to_string());
+        }
+        write_json_pretty(&self.project_roots_file(), &list)?;
+        Ok(list)
+    }
+
     // --- 메타데이터 ---
 
     /// 메타데이터 파일 경로들.
@@ -312,6 +350,9 @@ mod tests {
         p.set_project_pinned("C--x", "C:/x", true).unwrap();
         assert_eq!(p.load_pinned_projects().len(), 1);
         assert!(p.set_project_pinned("C--x", "C:/x", false).unwrap().is_empty());
+        assert_eq!(p.set_project_root("D:/w/k/", true).unwrap(), vec!["D:/w/k"]);
+        assert_eq!(p.set_project_root("d:/W/k", true).unwrap().len(), 1);
+        assert!(p.set_project_root("D:/w/K", false).unwrap().is_empty());
         assert!(p.get_favorite_sessions().unwrap().is_empty());
         assert_eq!(p.set_session_favorite("s1", true).unwrap(), vec!["s1"]);
         assert_eq!(p.set_session_favorite("s1", true).unwrap(), vec!["s1"]);
@@ -335,5 +376,14 @@ mod tests {
         p.import_metadata_from(&out).unwrap();
         assert_eq!(p.labels_for_session("s1"), vec!["a"]);
         assert_eq!(p.load_session_titles()["s1"], "T");
+    }
+
+    #[test]
+    fn nearest_root_picks_deepest() {
+        let roots = vec!["D:/w".to_string(), "D:/w/keencho".to_string()];
+        assert_eq!(nearest_root("D:/w/keencho/tabsy/native", &roots), Some(("D:/w/keencho", "tabsy\\native".into())));
+        assert_eq!(nearest_root("d:/W/Keencho/", &roots), Some(("D:/w/keencho", String::new())));
+        assert_eq!(nearest_root("D:/w/pimz/ams", &roots), Some(("D:/w", "pimz\\ams".into())));
+        assert_eq!(nearest_root("D:/wx/a", &roots), None);
     }
 }

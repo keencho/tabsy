@@ -181,6 +181,44 @@ impl Render for SettingsView {
     }
 }
 
+/// 최상위 폴더 목록: 추가 · 해제
+fn roots_card(shared: &Entity<Shared>, roots: &[String], mono: SharedString, pal: Pal) -> impl IntoElement {
+    let add = {
+        let shared = shared.clone();
+        Button::new("root-add").label("추가").small().on_click(move |_, _, cx| {
+            let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("최상위 폴더 선택".into()) });
+            let shared = shared.clone();
+            cx.spawn(async move |cx| {
+                if let Ok(Ok(Some(p))) = rx.await {
+                    if let Some(d) = p.into_iter().next() {
+                        shared.update(cx, |s, cx| {
+                            crate::sidebar::set_root(s, &d.to_string_lossy(), true);
+                            cx.notify();
+                        });
+                    }
+                }
+            })
+            .detach();
+        })
+    };
+    let mut c = card(pal).child(heading("최상위 폴더", None, pal));
+    for (i, r) in roots.iter().enumerate() {
+        let (shared, r2) = (shared.clone(), r.clone());
+        c = c.child(
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().text_xs().font_family(mono.clone()).child(r.clone()))
+                .child(Button::new(SharedString::from(format!("root-del-{i}"))).label("해제").small().on_click(move |_, _, cx| {
+                    shared.update(cx, |s, cx| {
+                        crate::sidebar::set_root(s, &r2, false);
+                        cx.notify();
+                    })
+                })),
+        );
+    }
+    c.child(h_flex().child(add))
+}
+
 fn card(pal: Pal) -> Div {
     v_flex().p_4().gap_2().rounded_lg().bg(pal.raised).border_1().border_color(pal.border)
 }
@@ -681,6 +719,7 @@ impl SettingsView {
             .gap_3()
             .child(launch)
             .child(card(pal).child(heading("사이드바 위치", None, pal)).child(h_flex().gap_2().child(pos_btn("왼쪽", SidebarPos::Left)).child(pos_btn("오른쪽", SidebarPos::Right))))
+            .child(roots_card(&shared, &s.data.roots, s.prefs.term_font.clone().into(), pal))
             .child(
                 card(pal)
                     .child(sw("sb", "터미널 상태 바", p.statusbar_visible, |p, v| p.statusbar_visible = v))

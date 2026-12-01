@@ -21,6 +21,8 @@ pub struct Prefs {
     pub collapsed: BTreeSet<String>,
     /// 사이드바 프로젝트 순서 (노드 키). 없는 프로젝트는 뒤에 기본 순서로
     pub project_order: Vec<String>,
+    /// 최상위 폴더 안 프로젝트 순서 {최상위 키: [자식 키]}
+    pub child_order: BTreeMap<String, Vec<String>>,
     pub statusbar_visible: bool,
     /// 화면 글꼴 이름
     pub ui_font: String,
@@ -63,6 +65,7 @@ impl Default for Prefs {
             sidebar_hidden: false,
             collapsed: BTreeSet::new(),
             project_order: Vec::new(),
+            child_order: BTreeMap::new(),
             statusbar_visible: true,
             ui_font: "Pretendard".into(),
             term_font: "Cascadia Code".into(),

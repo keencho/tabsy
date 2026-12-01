@@ -100,6 +100,10 @@ impl Paths {
     pub fn pinned_projects_file(&self) -> PathBuf {
         self.claude_dir().join("pinned-projects.json")
     }
+    /// `~/.claude/project-roots.json`
+    pub fn project_roots_file(&self) -> PathBuf {
+        self.claude_dir().join("project-roots.json")
+    }
     /// `~/.claude/accounts.json`
     pub fn accounts_file(&self) -> PathBuf {
         self.claude_dir().join("accounts.json")

@@ -83,6 +83,8 @@ pub struct Workspace {
     pub query: String,
     pub filters_open: bool,
     pub project_filter: Option<String>,
+    /// 최상위 폴더 경로로 거르기
+    pub root_filter: Option<String>,
     /// Some("") = 라벨 없음
     pub tag_filter: Option<String>,
     last_term_size: f32,
@@ -232,6 +234,7 @@ impl Workspace {
             query: String::new(),
             filters_open: false,
             project_filter: None,
+            root_filter: None,
             tag_filter: None,
             last_term_size: 0.0,
             last_size_rev: 0,

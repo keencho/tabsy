@@ -138,6 +138,8 @@ pub struct Data {
     pub project_labels: HashMap<String, String>,
     pub favorites: HashSet<String>,
     pub pinned: Vec<ssm_core::PinnedProject>,
+    /// 최상위 폴더 경로
+    pub roots: Vec<String>,
     pub accounts: Vec<Account>,
     pub label_map: HashMap<String, String>,
     pub session_map: HashMap<String, String>,
@@ -318,6 +320,7 @@ impl Shared {
         self.data.project_labels = p.load_project_labels();
         self.data.favorites = p.get_favorite_sessions().unwrap_or_default().into_iter().collect();
         self.data.pinned = p.load_pinned_projects();
+        self.data.roots = p.load_project_roots();
         self.data.accounts = p.load_accounts();
         self.data.label_map = p.load_label_account_map();
         self.data.session_map = p.load_session_account_map();

@@ -23,7 +23,7 @@ pub use accounts::{
 };
 pub use claude_config::{CfgItem, CfgKind};
 pub use config::AppConfig;
-pub use labels::{Labels, MetadataExport, MetadataPaths, PinnedProject};
+pub use labels::{nearest_root, norm_path, Labels, MetadataExport, MetadataPaths, PinnedProject};
 pub use launch::{
     claude_args, find_claude, find_claude_in, inherited_env_to_remove, open_path_in_os,
     ClaudeCommand, ClaudeExe, ClaudeKind, CREATE_NO_WINDOW,
