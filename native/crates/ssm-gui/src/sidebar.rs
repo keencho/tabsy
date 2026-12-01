@@ -51,12 +51,22 @@ fn root_key(path: &str) -> String {
     format!("__root__:{}", ssm_core::norm_path(path))
 }
 
-/// 프로젝트가 들어갈 최상위 폴더와 상대 경로. 직접 붙인 프로젝트 라벨이 있으면 라벨 묶음이 우선이라 None
-fn root_of<'a>(s: &'a Shared, folder: &str, path: &str) -> Option<(&'a str, String)> {
-    if s.project_label(folder).is_some_and(|l| !l.is_empty()) {
-        return None;
-    }
+/// 프로젝트가 들어갈 최상위 폴더와 상대 경로. 라벨이 있어도 최상위 폴더 안에 둠 (라벨 묶음은 같은 최상위 안에서만)
+fn root_of<'a>(s: &'a Shared, path: &str) -> Option<(&'a str, String)> {
     ssm_core::nearest_root(path, &s.data.roots)
+}
+
+/// 같은 라벨을 단 폴더들 (세션이 남아 있거나 고정한 것만, 지운 폴더의 라벨로 부풀지 않게). `scope` 를 통과한 것만 셈
+fn label_members(s: &Shared, label: &str, scope: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    let all = s.data.sessions.iter().map(|x| (&x.project_folder, &x.project_path)).chain(s.data.pinned.iter().map(|p| (&p.folder, &p.path)));
+    let mut m: Vec<(String, String)> = Vec::new();
+    for (folder, path) in all {
+        if s.project_label(folder).is_some_and(|l| l == label) && scope(path) && !m.iter().any(|(f, _)| f == folder) {
+            m.push((folder.clone(), path.clone()));
+        }
+    }
+    m.sort_by(|a, b| util::ko_cmp(&util::last_segment(&a.1), &util::last_segment(&b.1)));
+    m
 }
 
 fn matches(s: &Shared, x: &SessionInfo, q: &str) -> bool {
@@ -74,7 +84,7 @@ fn in_project(ws: &Workspace, s: &Shared, x: &SessionInfo) -> bool {
 /// 위쪽 칩(프로젝트 라벨·최상위 폴더) 거르기
 fn in_scope(ws: &Workspace, s: &Shared, folder: &str, path: &str) -> bool {
     if let Some(r) = &ws.root_filter {
-        return root_of(s, folder, path).is_some_and(|(x, _)| ssm_core::norm_path(x) == ssm_core::norm_path(r));
+        return root_of(s, path).is_some_and(|(x, _)| ssm_core::norm_path(x) == ssm_core::norm_path(r));
     }
     ws.project_filter.as_ref().is_none_or(|l| s.project_label(folder) == Some(l))
 }
@@ -101,23 +111,23 @@ fn build_nodes(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProje
         .collect();
     let mut rest = Vec::new();
     for x in list {
-        match root_of(s, &x.project_folder, &x.project_path) {
-            Some((r, rel)) => {
-                if let Some(n) = root_nodes.iter_mut().find(|n| n.key == root_key(r)) {
-                    root_child(n, &x.project_folder, &x.project_path, rel, s).sessions.push(x);
-                }
-            }
+        match root_of(s, &x.project_path) {
+            Some((r, rel)) => match root_nodes.iter_mut().find(|n| n.key == root_key(r)) {
+                Some(n) => root_child(n, r, &x.project_folder, &x.project_path, rel, s).sessions.push(x),
+                None => rest.push(x),
+            },
             None => rest.push(x),
         }
     }
     let mut rest_pins = Vec::new();
     for p in pins {
-        match root_of(s, &p.folder, &p.path) {
-            Some((r, rel)) => {
-                if let Some(n) = root_nodes.iter_mut().find(|n| n.key == root_key(r)) {
-                    root_child(n, &p.folder, &p.path, rel, s);
+        match root_of(s, &p.path) {
+            Some((r, rel)) => match root_nodes.iter_mut().find(|n| n.key == root_key(r)) {
+                Some(n) => {
+                    root_child(n, r, &p.folder, &p.path, rel, s);
                 }
-            }
+                None => rest_pins.push(p.clone()),
+            },
             None => rest_pins.push(p.clone()),
         }
     }
@@ -136,45 +146,56 @@ fn build_nodes(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProje
     }
     root_nodes.sort_by(|a, b| util::ko_cmp(&a.name, &b.name));
     let mut nodes = root_nodes;
-    nodes.extend(build_flat(s, rest, &rest_pins));
+    nodes.extend(build_flat(s, rest, &rest_pins, roots));
     // 끌어서 정한 순서가 먼저, 나머지는 기본 순서 그대로 뒤에
     let order = &s.prefs.project_order;
     nodes.sort_by_key(|n| order.iter().position(|k| *k == n.key).unwrap_or(usize::MAX));
     nodes
 }
 
-/// 최상위 노드 안에서 그 폴더 자리: 최상위 폴더 자체면 노드 자신, 아니면 하위 프로젝트 (없으면 만듦)
-fn root_child<'a>(n: &'a mut Node, folder: &str, path: &str, rel: String, s: &Shared) -> &'a mut Node {
+/// 최상위 노드 안에서 그 폴더 자리: 최상위 폴더 자체면 노드 자신, 아니면 하위 프로젝트 (없으면 만듦).
+/// 라벨이 있으면 라벨이 이름이 되고, 같은 최상위 안에서 같은 라벨끼리 한 묶음
+fn root_child<'a>(n: &'a mut Node, root: &str, folder: &str, path: &str, rel: String, s: &Shared) -> &'a mut Node {
     if rel.is_empty() {
         return n;
     }
-    let key = format!("__child__:{folder}");
+    let label = s.project_label(folder).filter(|l| !l.is_empty()).cloned();
+    let key = match &label {
+        Some(l) => format!("__childlabel__:{}:{l}", n.key),
+        None => format!("__child__:{folder}"),
+    };
     let i = match n.children.iter().position(|c| c.key == key) {
         Some(i) => i,
         None => {
             let pinned = s.data.pinned.iter().any(|p| p.folder == folder);
-            n.children.push(Node::project(key, rel, folder, path, pinned));
+            let mut c = Node::project(key, rel.clone(), folder, path, pinned);
+            if let Some(l) = label {
+                let members = label_members(s, &l, |p| root_of(s, p).is_some_and(|(r, _)| r == root));
+                c.is_group = members.len() >= 2;
+                c.sub = Some(if c.is_group { format!("{}개 프로젝트", members.len()) } else { rel });
+                c.pinned = !c.is_group && pinned;
+                c.name = l.clone();
+                c.label = Some(l);
+                c.members = members;
+            }
+            n.children.push(c);
             n.children.len() - 1
         }
     };
     &mut n.children[i]
 }
 
-/// 최상위 폴더 밖: 라벨 묶음과 낱개 프로젝트 (옛 방식)
-fn build_flat(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProject]) -> Vec<Node> {
-    // 라벨별 프로젝트: 세션이 남아 있거나 고정한 폴더만 셈 (지운 폴더의 라벨이 남아 '6개 프로젝트' 처럼 부풀지 않게)
+/// 최상위 폴더 밖 (또는 지금 안 보이는 최상위 안): 라벨 묶음과 낱개 프로젝트 (옛 방식)
+fn build_flat(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProject], roots: &[String]) -> Vec<Node> {
+    // 라벨별 프로젝트. 보이는 최상위 폴더 안 것은 그쪽 묶음이라 뺌
+    let flat = |p: &str| root_of(s, p).is_none_or(|(r, _)| !roots.iter().any(|x| x == r));
     let mut label_members: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let all = s.data.sessions.iter().map(|x| (&x.project_folder, &x.project_path)).chain(s.data.pinned.iter().map(|p| (&p.folder, &p.path)));
-    for (folder, path) in all {
+    for folder in list.iter().map(|x| &x.project_folder).chain(pins.iter().map(|p| &p.folder)) {
         if let Some(l) = s.project_label(folder).filter(|l| !l.is_empty()) {
-            let m = label_members.entry(l.clone()).or_default();
-            if !m.iter().any(|(f, _)| f == folder) {
-                m.push((folder.clone(), path.clone()));
+            if !label_members.contains_key(l) {
+                label_members.insert(l.clone(), self::label_members(s, l, flat));
             }
         }
-    }
-    for m in label_members.values_mut() {
-        m.sort_by(|a, b| util::ko_cmp(&util::last_segment(&a.1), &util::last_segment(&b.1)));
     }
     let mut map: BTreeMap<String, Node> = BTreeMap::new();
     let node_for = |map: &mut BTreeMap<String, Node>, folder: &str, path: &str| -> String {
@@ -662,6 +683,8 @@ fn node_header(node: &Node, parent: Option<String>, index: usize, keys: Rc<Vec<S
             if is_group {
                 let label = label.clone().unwrap_or_default();
                 let (w1, w2, w3, l1, l2, l3) = (ws.clone(), ws.clone(), ws.clone(), label.clone(), label.clone(), label.clone());
+                let folders: Vec<String> = members.iter().map(|(f, _)| f.clone()).collect();
+                let (f1, f2, f3) = (folders.clone(), folders.clone(), folders);
                 // 새 세션: 묶음 안 프로젝트 고르기 + 다른 폴더(고르면 이 묶음에 넣고 시작)
                 let new_in = {
                     let (ws, members, label) = (ws.clone(), members.clone(), label.clone());
@@ -701,13 +724,13 @@ fn node_header(node: &Node, parent: Option<String>, index: usize, keys: Rc<Vec<S
                 return menu
                     .submenu_with_icon(Some(Icon::new(IconName::Plus)), "새 세션 시작", window, cx, new_in)
                     .separator()
-                    .item(PopupMenuItem::new("그룹 라벨 편집").icon(IconName::Pencil).on_click(move |_, window, cx| edit_group_label(&w1, &l1, window, cx)))
+                    .item(PopupMenuItem::new("그룹 라벨 편집").icon(IconName::Pencil).on_click(move |_, window, cx| edit_group_label(&w1, &l1, &f1, window, cx)))
                     .submenu("묶음에서 빼기", window, cx, remove)
-                    .item(PopupMenuItem::new("묶음 풀기").icon(IconName::Ungroup).on_click(move |_, window, cx| ungroup(&w3, &l3, window, cx)))
+                    .item(PopupMenuItem::new("묶음 풀기").icon(IconName::Ungroup).on_click(move |_, window, cx| ungroup(&w3, &l3, &f3, window, cx)))
                     .separator()
                     .pipe(|m| order_items(m, &ws, &parent, &menu_keys, index, has_order))
                     .separator()
-                    .item(PopupMenuItem::new("그룹 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_group(&w2, &l2, window, cx)));
+                    .item(PopupMenuItem::new("그룹 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_group(&w2, &l2, &f2, window, cx)));
             }
             let new = |label: &str, model: Option<&'static str>, new_window: bool| {
                 let (ws, path, folder) = (ws.clone(), path.clone(), folder.clone());
@@ -1211,9 +1234,8 @@ fn edit_project_label(ws: &WeakEntity<Workspace>, folder: &str, path: &str, wind
     });
 }
 
-fn edit_group_label(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window, cx: &mut App) {
-    let Some(folders) = read_shared(ws, cx, |s| s.folders_for_label(label)) else { return };
-    let ws = ws.clone();
+fn edit_group_label(ws: &WeakEntity<Workspace>, label: &str, folders: &[String], window: &mut Window, cx: &mut App) {
+    let (ws, folders) = (ws.clone(), folders.to_vec());
     dialogs::prompt(window, cx, "그룹 라벨", &format!("{}개 프로젝트에 같이 적용됩니다. 비우면 모두 삭제.", folders.len()), label, move |t, _, cx| {
         with_shared(&ws, cx, |s, cx| {
             for f in &folders {
@@ -1226,9 +1248,8 @@ fn edit_group_label(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window
 }
 
 /// 묶음 풀기: 이 라벨이 붙은 프로젝트 전부에서 라벨을 지움 (세션은 그대로)
-fn ungroup(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window, cx: &mut App) {
-    let Some(folders) = read_shared(ws, cx, |s| s.folders_for_label(label)) else { return };
-    let ws = ws.clone();
+fn ungroup(ws: &WeakEntity<Workspace>, label: &str, folders: &[String], window: &mut Window, cx: &mut App) {
+    let (ws, folders) = (ws.clone(), folders.to_vec());
     dialogs::confirm(window, cx, "묶음 풀기", &format!("\"{label}\" 묶음을 풀까요?\n프로젝트는 따로따로 보이고, 세션은 지워지지 않습니다."), "풀기", false, move |_, cx| {
         with_shared(&ws, cx, |s, cx| {
             for f in &folders {
@@ -1261,14 +1282,9 @@ fn open_folder_into_group(ws: &mut Workspace, label: String, window: &mut Window
     .detach();
 }
 
-fn delete_group(ws: &WeakEntity<Workspace>, label: &str, window: &mut Window, cx: &mut App) {
-    let Some((folders, n)) = read_shared(ws, cx, |s| {
-        let f = s.folders_for_label(label);
-        let n = s.data.sessions.iter().filter(|x| f.contains(&x.project_folder)).count();
-        (f, n)
-    }) else {
-        return;
-    };
+fn delete_group(ws: &WeakEntity<Workspace>, label: &str, folders: &[String], window: &mut Window, cx: &mut App) {
+    let folders = folders.to_vec();
+    let Some(n) = read_shared(ws, cx, |s| s.data.sessions.iter().filter(|x| folders.contains(&x.project_folder)).count()) else { return };
     let Some(shared) = ws.upgrade().map(|w| w.read(cx).shared.clone()) else { return };
     let ids: Vec<String> = shared.read(cx).data.sessions.iter().filter(|x| folders.contains(&x.project_folder)).map(|x| x.session_id.clone()).collect();
     let open = shared.read(cx).open_session_ids();

@@ -604,12 +604,6 @@ impl Shared {
         self.data.project_labels.get(folder).filter(|s| !s.is_empty())
     }
 
-    pub fn folders_for_label(&self, label: &str) -> Vec<String> {
-        let mut v: Vec<String> = self.data.project_labels.iter().filter(|(_, l)| *l == label).map(|(f, _)| f.clone()).collect();
-        v.sort();
-        v
-    }
-
     fn set_status(&mut self, pane: &str, state: HookState, detail: String) {
         self.status_seq += 1;
         self.pane_status.insert(pane.to_string(), PaneStatus { state, detail, seq: self.status_seq });
