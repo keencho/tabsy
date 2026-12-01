@@ -96,15 +96,45 @@ pub(crate) struct Pty {
     pub processor: Arc<Mutex<Processor<StdSyncHandler>>>,
     pub writer: Writer,
     pub size: Arc<Mutex<WindowSize>>,
-    master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
+    /// 실행 중인 프로세스. 대기 화면(`idle`)이면 None
+    proc: Option<Proc>,
     pub exited: Arc<AtomicBool>,
-    #[cfg(windows)]
-    job: Option<win32job::Job>,
     pub last_output: Arc<Mutex<Instant>>,
 }
 
+struct Proc {
+    master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    #[cfg(windows)]
+    job: Option<win32job::Job>,
+}
+
+type TermParts = (Arc<FairMutex<Term<Listener>>>, Arc<Mutex<Processor<StdSyncHandler>>>, Arc<Mutex<WindowSize>>);
+
+/// 화면 상태(Term)와 해석기 만들기 (실행·대기 공통)
+fn new_term(cols: u16, rows: u16, writer: Writer, tx: Sender<PtyNotice>) -> TermParts {
+    let size = Arc::new(Mutex::new(WindowSize { num_lines: rows, num_cols: cols, cell_width: 8, cell_height: 16 }));
+    let listener = Listener { writer, size: size.clone(), tx };
+    // 스크롤백 50000줄, 더블클릭 단어 구분자는 / . : 를 빼서 경로(src/a.ts:12)를 통째로 고름 (옛 앱 v1.0.x)
+    let config = Config { scrolling_history: 50000, semantic_escape_chars: " ()[]{}',\"`\t".into(), ..Config::default() };
+    let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(cols as usize, rows as usize), listener)));
+    let processor = Arc::new(Mutex::new(Processor::<StdSyncHandler>::new()));
+    (term, processor, size)
+}
+
 impl Pty {
+    /// 프로세스 없이 화면만 (차례를 기다리는 pane). 입력은 버림
+    pub fn idle(cols: u16, rows: u16, tx: Sender<PtyNotice>) -> Self {
+        let (rows, cols) = (rows.max(2), cols.max(10));
+        let writer: Writer = Arc::new(Mutex::new(Box::new(std::io::sink())));
+        let (term, processor, size) = new_term(cols, rows, writer.clone(), tx);
+        Self { term, processor, writer, size, proc: None, exited: Arc::new(AtomicBool::new(false)), last_output: Arc::new(Mutex::new(Instant::now())) }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.proc.is_none()
+    }
+
     pub fn spawn(opts: &SpawnOptions, tx: Sender<PtyNotice>, notify: Notify) -> Result<Self, String> {
         let rows = opts.rows.max(2);
         let cols = opts.cols.max(10);
@@ -139,12 +169,7 @@ impl Pty {
 
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
         let writer: Writer = Arc::new(Mutex::new(pair.master.take_writer().map_err(|e| e.to_string())?));
-        let size = Arc::new(Mutex::new(WindowSize { num_lines: rows, num_cols: cols, cell_width: 8, cell_height: 16 }));
-        let listener = Listener { writer: writer.clone(), size: size.clone(), tx: tx.clone() };
-        // 스크롤백 50000줄, 더블클릭 단어 구분자는 / . : 를 빼서 경로(src/a.ts:12)를 통째로 고름 (옛 앱 v1.0.x)
-        let config = Config { scrolling_history: 50000, semantic_escape_chars: " ()[]{}',\"`\t".into(), ..Config::default() };
-        let term = Arc::new(FairMutex::new(Term::new(config, &TermSize::new(cols as usize, rows as usize), listener)));
-        let processor = Arc::new(Mutex::new(Processor::<StdSyncHandler>::new()));
+        let (term, processor, size) = new_term(cols, rows, writer.clone(), tx.clone());
         let exited = Arc::new(AtomicBool::new(false));
         let last_output = Arc::new(Mutex::new(Instant::now()));
 
@@ -154,6 +179,13 @@ impl Pty {
             }
             std::fs::OpenOptions::new().create(true).append(true).open(p).ok()
         });
+
+        // 프로그램이 끝나도 ConPTY(OpenConsole)가 출력 통로를 닫지 않아 읽기 쪽에서 끝을 못 알아채는 경우가 있어
+        // 프로세스 끝남을 직접 기다림 (읽기 쪽 끝과 먼저 오는 쪽이 한 번만 알림)
+        #[cfg(windows)]
+        if let Some(pid) = child.process_id() {
+            watch_exit(pid, exited.clone(), tx.clone(), notify.clone());
+        }
 
         {
             let term = term.clone();
@@ -181,8 +213,9 @@ impl Pty {
                             }
                         }
                     }
-                    exited.store(true, Ordering::SeqCst);
-                    let _ = tx.send(PtyNotice::Exited);
+                    if !exited.swap(true, Ordering::SeqCst) {
+                        let _ = tx.send(PtyNotice::Exited);
+                    }
                     notify();
                 })
                 .map_err(|e| e.to_string())?;
@@ -193,11 +226,13 @@ impl Pty {
             processor,
             writer,
             size,
-            master: pair.master,
-            child,
+            proc: Some(Proc {
+                master: pair.master,
+                child,
+                #[cfg(windows)]
+                job,
+            }),
             exited,
-            #[cfg(windows)]
-            job,
             last_output,
         })
     }
@@ -214,7 +249,9 @@ impl Pty {
 
     pub fn resize(&self, rows: u16, cols: u16, cell_w: u16, cell_h: u16) {
         *self.size.lock().unwrap() = WindowSize { num_lines: rows, num_cols: cols, cell_width: cell_w, cell_height: cell_h };
-        let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        if let Some(p) = &self.proc {
+            let _ = p.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        }
     }
 
     /// 동기화 출력(BSU)이 끝 신호 없이 멈췄으면 시간 지나 풀어 줌
@@ -230,14 +267,15 @@ impl Pty {
 
     /// 프로세스 트리 전체를 끝낸다. 기다리지 않음 (~즉시).
     pub fn kill(&mut self) {
+        let Some(p) = self.proc.as_mut() else { return };
         // Job 핸들을 닫으면 KILL_ON_JOB_CLOSE 로 트리 전체가 끝남
         #[cfg(windows)]
-        drop(self.job.take());
-        let _ = self.child.kill();
+        drop(p.job.take());
+        let _ = p.child.kill();
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.process_id()
+        self.proc.as_ref().and_then(|p| p.child.process_id())
     }
 }
 
@@ -245,6 +283,33 @@ impl Drop for Pty {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// 프로세스가 끝나면 (남은 출력이 들어올 틈을 잠깐 두고) 끝남을 알림. 이미 알렸으면 아무것도 안 함
+#[cfg(windows)]
+fn watch_exit(pid: u32, exited: Arc<AtomicBool>, tx: Sender<PtyNotice>, notify: Notify) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, INFINITE};
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    // SAFETY: 방금 띄운 자식의 pid 로 기다리기 전용 핸들을 연다 (띄운 직후라 다른 프로세스일 수 없음)
+    let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return;
+    }
+    // 핸들(포인터)은 스레드로 못 넘겨서 정수로
+    let h = h as isize;
+    let _ = std::thread::Builder::new().name("pty-exit".into()).spawn(move || {
+        // SAFETY: 위에서 연 핸들을 기다린 뒤 닫는다 (이 스레드만 씀)
+        unsafe {
+            WaitForSingleObject(h as _, INFINITE);
+            CloseHandle(h as _);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if !exited.swap(true, Ordering::SeqCst) {
+            let _ = tx.send(PtyNotice::Exited);
+            notify();
+        }
+    });
 }
 
 /// 자식 프로세스를 넣을 Job (닫히면 트리 전체 종료)

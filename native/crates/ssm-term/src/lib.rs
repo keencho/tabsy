@@ -130,6 +130,18 @@ impl Terminal {
         Ok(Self { pty, rx, osc_title: None, cols: opts.cols.max(10) as usize, rows: opts.rows.max(2) as usize, bell_at: None, search: vec![], search_cur: None })
     }
 
+    /// 프로세스 없이 화면만 있는 터미널 (차례를 기다리는 pane). 나중에 `spawn` 한 것으로 바꿔 끼움
+    pub fn idle(cols: u16, rows: u16) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let pty = pty::Pty::idle(cols, rows, tx);
+        Self { pty, rx, osc_title: None, cols: cols.max(10) as usize, rows: rows.max(2) as usize, bell_at: None, search: vec![], search_cur: None }
+    }
+
+    /// 프로세스 없는 대기 터미널인지
+    pub fn is_idle(&self) -> bool {
+        self.pty.is_idle()
+    }
+
     pub fn exited(&self) -> bool {
         self.pty.exited.load(Ordering::SeqCst)
     }
@@ -522,5 +534,54 @@ mod tests {
         // 한글 사이
         let (s, _, u) = find_url("링크 https://claude.ai/c 끝", 4).unwrap();
         assert_eq!((s, u.as_str()), (3, "https://claude.ai/c"));
+    }
+
+    /// 대기 터미널: 프로세스 없이 글자를 찍고, 입력·크기 바꾸기·끝내기를 해도 멀쩡함
+    #[test]
+    fn idle_terminal_has_no_process() {
+        let mut t = super::Terminal::idle(80, 20);
+        assert!(t.is_idle());
+        assert_eq!(t.pid(), None);
+        assert!(!t.exited());
+        assert_eq!(t.grid_size(), (80, 20));
+        t.print_notice("waiting...");
+        assert!(t.screen_text().contains("waiting..."));
+        t.write(b"typed while waiting");
+        t.resize(100, 30, 8, 16);
+        assert_eq!(t.grid_size(), (100, 30));
+        assert!(t.pump(&super::theme_by_id(None).term).is_empty());
+        t.kill();
+        assert!(!t.exited());
+    }
+
+    /// 진짜 실행은 idle 이 아님
+    #[cfg(windows)]
+    #[test]
+    fn spawned_terminal_is_not_idle() {
+        let opts = super::SpawnOptions { program: "cmd.exe".into(), args: vec!["/c".into(), "echo hi".into()], rows: 10, cols: 40, ..Default::default() };
+        let mut t = super::Terminal::spawn(&opts, std::sync::Arc::new(|| {})).unwrap();
+        assert!(!t.is_idle());
+        assert!(t.pid().is_some());
+        t.kill();
+    }
+
+    /// 프로그램이 스스로 끝나면 (ConPTY 가 출력 통로를 안 닫아도) 끝남을 정확히 한 번 알림
+    #[cfg(windows)]
+    #[test]
+    fn exit_is_reported_once_even_if_conpty_stays_open() {
+        let opts = super::SpawnOptions { program: "cmd.exe".into(), args: vec!["/c".into(), "echo bye".into()], rows: 10, cols: 40, ..Default::default() };
+        let mut t = super::Terminal::spawn(&opts, std::sync::Arc::new(|| {})).unwrap();
+        let th = super::theme_by_id(None).term;
+        let start = std::time::Instant::now();
+        let mut exits = 0;
+        while start.elapsed() < std::time::Duration::from_secs(10) {
+            exits += t.pump(&th).iter().filter(|n| matches!(n, super::PtyNotice::Exited)).count();
+            if exits > 0 && start.elapsed() > std::time::Duration::from_secs(2) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(t.exited(), "끝남을 못 알아챔");
+        assert_eq!(exits, 1, "끝남 알림은 한 번만");
     }
 }

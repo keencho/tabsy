@@ -70,6 +70,38 @@ pub fn target_window(ws: &WeakEntity<Workspace>, line: &str, cx: &App) -> Option
     Some((h, wk, rest.to_string()))
 }
 
+/// 모든 창의 탭·pane 실제 상태 (테스트가 읽음)
+fn live_state(ws: &WeakEntity<Workspace>, cx: &App) -> String {
+    use serde_json::json;
+    let Some(w) = ws.upgrade() else { return "없음".into() };
+    let shared = w.read(cx).shared.read(cx);
+    let windows: Vec<serde_json::Value> = shared
+        .windows
+        .iter()
+        .filter_map(|(_, wk)| wk.upgrade())
+        .map(|e| {
+            let w = e.read(cx);
+            let tabs: Vec<serde_json::Value> = w
+                .tabs
+                .iter()
+                .map(|t| {
+                    let panes: Vec<serde_json::Value> = t
+                        .panes
+                        .iter()
+                        .map(|p| {
+                            let v = p.view.read(cx);
+                            json!({ "id": p.id, "sid": p.launch.session_id, "title": p.title, "waiting": p.waiting, "queued": shared.is_waiting(&p.id), "idle": v.is_idle(), "exited": p.exited, "pid": v.term.pid(), "claude": p.launch.is_claude() })
+                        })
+                        .collect();
+                    json!({ "focused": t.focused, "zoomed": t.zoomed, "broadcast": t.broadcast, "ratios": t.ratios, "panes": panes })
+                })
+                .collect();
+            json!({ "is_main": w.is_main, "active": w.active, "bounds": w.bounds.map(|b| b.0), "tabs": tabs })
+        })
+        .collect();
+    json!({ "bin": format!("{:?}", shared.bin.phase), "version": shared.bin.version, "bin_msg": shared.bin.message, "waiting": shared.waiting_count(), "exe": shared.exe.path, "windows": windows }).to_string()
+}
+
 pub fn run(ws: &WeakEntity<Workspace>, line: &str, window: &mut Window, cx: &mut App) -> String {
     // "w<N> 명령" = N 번째 창에서 실행, "wins" = 창 목록
     if line.trim() == "wins" {
@@ -263,6 +295,81 @@ pub fn run(ws: &WeakEntity<Workspace>, line: &str, window: &mut Window, cx: &mut
             let q = window.painted_quads();
             let first: Vec<String> = q.iter().take(3).map(|q| format!("{:?}", q.bounds)).collect();
             return format!("quads={} {}", q.len(), first.join(" "));
+        }
+        // ── 복원·순서대로 열기 테스트용 ──
+        // 모든 창의 실제 상태 (JSON 한 줄)
+        "state" => return live_state(ws, cx),
+        // 메인 창을 닫을 때와 같이: 배치 저장 후 앱 끝
+        "quit" => {
+            let Some(w) = ws.upgrade() else { return "없음".into() };
+            let shared = w.read(cx).shared.clone();
+            shared.update(cx, |s, cx| s.save_layout_if_changed(cx));
+            cx.quit();
+            return "ok".into();
+        }
+        "claude-check" => {
+            let Some(w) = ws.upgrade() else { return "없음".into() };
+            let shared = w.read(cx).shared.clone();
+            shared.update(cx, |s, cx| {
+                s.bin.phase = crate::shared::BinPhase::Checking;
+                s.bg.check_claude_bin();
+                cx.notify();
+            });
+        }
+        "resume" => {
+            let Some(w) = ws.upgrade() else { return "없음".into() };
+            let sid = rest.trim().to_string();
+            w.update(cx, |w, cx| w.resume(&sid, None, None, false, window, cx));
+        }
+        "move-tab" | "merge-tab" | "split" | "close-pane" | "close-tab" | "detach" | "activate" | "focus-pane" | "zoom" | "divider" | "broadcast" | "pane-to-tab" | "send-main" | "split-resume" | "pane-type" | "pane-screen" => {
+            let Some(w) = ws.upgrade() else { return "없음".into() };
+            let n = |i: usize| nums.get(i).map(|v| *v as usize).unwrap_or(0);
+            let args: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+            return w.update(cx, |w, cx| {
+                let tabs = w.tabs.len();
+                let pane_ok = |w: &Workspace, ti: usize, pi: usize| w.tabs.get(ti).is_some_and(|t| pi < t.panes.len());
+                if !matches!(cmd, "move-tab" | "merge-tab") && n(0) >= tabs {
+                    return format!("탭 번호 범위 밖: {} (탭 {tabs}개)", n(0));
+                }
+                match cmd {
+                    "move-tab" => w.move_tab(n(0), n(1)),
+                    "merge-tab" => w.merge_tab(n(0), n(1), window, cx),
+                    "split" => w.split(n(0), None, window, cx),
+                    "split-resume" => {
+                        let spec = args.get(1).and_then(|sid| w.shared.read(cx).resume_spec(sid, None, None));
+                        match spec {
+                            Some(spec) => w.split(n(0), Some(spec), window, cx),
+                            None => return "세션 없음".into(),
+                        }
+                    }
+                    "close-pane" if pane_ok(w, n(0), n(1)) => w.close_pane(n(0), n(1), window, cx),
+                    "close-tab" => w.close_tab(n(0), window, cx),
+                    "detach" => w.detach_tab(n(0), window, cx),
+                    "send-main" => w.send_tab_to_main(n(0), window, cx),
+                    "activate" => {
+                        w.active = n(0);
+                        w.focus_active(window, cx);
+                    }
+                    "focus-pane" if pane_ok(w, n(0), n(1)) => {
+                        w.active = n(0);
+                        w.tabs[n(0)].focused = n(1);
+                        w.focus_active(window, cx);
+                    }
+                    "zoom" if pane_ok(w, n(0), n(1)) => w.toggle_zoom(n(0), n(1), cx),
+                    "divider" => w.set_ratio(n(0), n(1), nums.get(2).copied().unwrap_or(0.5)),
+                    "broadcast" => w.toggle_broadcast(n(0), cx),
+                    "pane-to-tab" if pane_ok(w, n(0), n(1)) => w.pane_to_new_tab(n(0), n(1), window, cx),
+                    // pane 에 글자 보내기 (\r = 엔터)
+                    "pane-type" if pane_ok(w, n(0), n(1)) => {
+                        let text = args.iter().skip(2).cloned().collect::<Vec<_>>().join(" ").replace("\\r", "\r");
+                        w.tabs[n(0)].panes[n(1)].view.read(cx).term.write(text.as_bytes());
+                    }
+                    "pane-screen" if pane_ok(w, n(0), n(1)) => return w.tabs[n(0)].panes[n(1)].view.read(cx).term.screen_text().replace('\n', " ⏎ "),
+                    _ => return "pane 번호 범위 밖".into(),
+                }
+                cx.notify();
+                "ok".to_string()
+            });
         }
         "info" => {
             let b = window.bounds();

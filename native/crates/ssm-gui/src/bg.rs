@@ -24,6 +24,10 @@ pub enum Msg {
     UpdateDownloaded(Result<std::path::PathBuf, String>),
     /// Claude Code hook 한 건
     Hook(crate::hook::HookMsg),
+    /// Claude Code 실행 파일 점검 진행 단계
+    BinStage(ssm_core::claude_bin::Stage),
+    /// Claude Code 실행 파일 점검·업데이트 끝
+    BinDone(Box<ssm_core::claude_bin::MaintainReport>),
 }
 
 /// 업데이트 확인 방식 (옛 앱 v1.2.6): 시작 직후는 바로 묻고, 6시간마다는 표시만, 수동은 결과를 알림
@@ -55,6 +59,7 @@ pub struct Bg {
     oauth_kick: Sender<()>,
     usage_kick: Sender<()>,
     update_kick: Sender<UpdateKind>,
+    bin_kick: Sender<()>,
     /// hook 을 받는 로컬 포트 (0 이면 못 엶)
     pub hook_port: u16,
 }
@@ -136,11 +141,13 @@ impl Bg {
                 .name("update".into())
                 .spawn(move || {
                     // 확인용 창·개발 실행(cargo run)은 자동 확인 안 함 (수동은 됨)
-                    let auto = !std::env::args().any(|a| a == "--dev-offscreen") && !cfg!(debug_assertions);
+                    // 확인용: TABSY_UPDATE_TEST_VER=2.0.0 이면 그 버전인 척 자동 확인 (개발판에서 업데이트 흐름 시험)
+                    let test_ver = std::env::var("TABSY_UPDATE_TEST_VER").ok().filter(|_| cfg!(debug_assertions));
+                    let auto = test_ver.is_some() || (!std::env::args().any(|a| a == "--dev-offscreen") && !cfg!(debug_assertions));
                     let mut kind = if auto { Some(UpdateKind::Startup) } else { None };
                     loop {
                         if let Some(k) = kind {
-                            let r = ssm_core::update::check_for_update(env!("CARGO_PKG_VERSION"));
+                            let r = ssm_core::update::check_for_update(test_ver.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")));
                             let _ = tx.send(Msg::UpdateChecked(k, r));
                         }
                         // 6시간마다 (옛 앱 UPDATE_CHECK_INTERVAL_MS)
@@ -152,6 +159,41 @@ impl Bg {
                     }
                 })
                 .expect("update thread");
+        }
+
+        // Claude Code 실행 파일: 시작할 때 한 번, 그 뒤 6시간마다(Tabsy 업데이트 확인과 같은 주기) 점검·업데이트.
+        // 각 세션은 자동 업데이트를 끄고 띄우므로 업데이트는 여기서만 (여러 claude 가 동시에 exe 를 바꿔 끼우다 부딪히지 않게)
+        let (bin_kick, bin_rx) = mpsc::channel::<()>();
+        {
+            let (tx, home) = (tx.clone(), paths.home.clone());
+            std::thread::Builder::new()
+                .name("claude-bin".into())
+                .spawn(move || loop {
+                    let report = if crate::persist_enabled() {
+                        let mut cfg = ssm_core::claude_bin::MaintainConfig::new(&home, ssm_core::find_claude(), true);
+                        // 끝까지 돌리는 테스트용 (개발판만): 작은 가짜 claude.exe 를 깨진 것으로 보지 않게
+                        if crate::test_home() {
+                            if let Some(n) = std::env::var("TABSY_TEST_MIN_EXE_BYTES").ok().and_then(|v| v.parse().ok()) {
+                                cfg.min_bytes = n;
+                            }
+                        }
+                        ssm_core::claude_bin::maintain(&cfg, |st| {
+                            let _ = tx.send(Msg::BinStage(st));
+                        })
+                    } else {
+                        // 확인용 숨긴 창은 사용자의 claude 를 건드리지 않음
+                        ssm_core::claude_bin::MaintainReport { notes: vec!["확인용 실행이라 점검을 건너뜀".into()], ..Default::default() }
+                    };
+                    for n in &report.notes {
+                        eprintln!("[claude-bin] {n}");
+                    }
+                    let _ = tx.send(Msg::BinDone(Box::new(report)));
+                    match bin_rx.recv_timeout(Duration::from_secs(6 * 60 * 60)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                })
+                .expect("claude-bin thread");
         }
 
         // Claude Code hook → 앱 (127.0.0.1 임의 포트, 한 줄 = 한 건)
@@ -178,7 +220,12 @@ impl Bg {
             Err(_) => 0,
         };
 
-        Self { tx, rx, wanted, oauth_kick, usage_kick, update_kick, hook_port }
+        Self { tx, rx, wanted, oauth_kick, usage_kick, update_kick, bin_kick, hook_port }
+    }
+
+    /// Claude Code 실행 파일 지금 점검·업데이트
+    pub fn check_claude_bin(&self) {
+        let _ = self.bin_kick.send(());
     }
 
     pub fn kick_oauth(&self) {

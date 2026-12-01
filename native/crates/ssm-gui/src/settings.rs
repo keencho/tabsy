@@ -137,8 +137,33 @@ impl Render for SettingsView {
             let u = &self.shared.read(cx).update;
             (u.checking, u.message.clone(), u.available.as_ref().map(|r| r.version.clone()))
         };
+        // Claude Code 실행 파일 점검·업데이트 (세션마다 하던 자동 업데이트를 앱이 한 번만)
+        let (bin_busy, bin_ver, bin_msg) = {
+            let b = &self.shared.read(cx).bin;
+            (b.phase.label().is_some(), b.version.clone(), b.message.clone())
+        };
+        let sh_bin = self.shared.clone();
         let sh = self.shared.clone();
         nav = nav.child(div().flex_1()).child(
+            v_flex()
+                .px_2()
+                .pb_2()
+                .gap_1()
+                .child(div().text_xs().text_color(pal.dim).child(match &bin_ver {
+                    Some(v) => format!("Claude Code v{v}"),
+                    None => "Claude Code".to_string(),
+                }))
+                .child(Button::new("check-claude").label(if bin_busy { "점검 중…" } else { "Claude Code 업데이트" }).small().disabled(bin_busy).on_click(move |_, _, cx| {
+                    sh_bin.update(cx, |s, cx| {
+                        // 끝날 때까지 새 세션은 기다림 (exe 를 바꿔 끼우는 도중에 띄우지 않게)
+                        s.bin.phase = crate::shared::BinPhase::Checking;
+                        s.bg.check_claude_bin();
+                        cx.notify();
+                    })
+                }))
+                .when_some(bin_msg.filter(|_| !bin_busy), |e, m| e.child(div().text_xs().text_color(pal.dim).whitespace_normal().child(m))),
+        );
+        nav = nav.child(
             v_flex()
                 .px_2()
                 .pb_1()
@@ -774,7 +799,7 @@ impl SettingsView {
                             cx.notify();
                         })
                     }))
-                    .child(div().text_xs().text_color(pal.dim).whitespace_normal().child("앱 종료, 비정상 종료, Windows 업데이트 재부팅 후에도 복원됩니다. 직접 닫은 탭과 따로 띄운 창에서 닫은 세션은 제외됩니다. 메시지를 한 번도 보내지 않은 새 세션은 복원되지 않습니다.")),
+                    .child(div().text_xs().text_color(pal.dim).whitespace_normal().child("앱 종료, 비정상 종료, Windows 업데이트 재부팅 후에도 창·탭 순서·분할 그대로 복원하고, 왼쪽 탭부터 하나씩 차례로 엽니다. 직접 닫은 탭, 따로 띄운 창에서 닫은 세션, claude 를 직접 끝낸(/exit) 세션은 제외됩니다. 메시지를 한 번도 보내지 않은 새 세션은 복원되지 않습니다.")),
             )
             .child(
                 card(pal)

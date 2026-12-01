@@ -30,8 +30,14 @@ pub struct Pane {
     pub title: String,
     pub launch: LaunchSpec,
     pub exited: bool,
+    /// 아직 실행 안 한 대기 pane (순서대로 열기·Claude Code 점검 중)
+    pub waiting: bool,
     _sub: Option<Subscription>,
 }
+
+/// 대기 pane 에 띄우는 안내
+/// (분할한 좁은 pane 에서도 잘리지 않게 짧게)
+const WAIT_TEXT: &str = "\x1b[2m차례를 기다리는 중…\x1b[0m\r\n";
 
 /// 다른 창으로 옮길 때 넘기는 pane (구독은 받는 창에서 새로)
 pub struct MovedPane {
@@ -41,6 +47,7 @@ pub struct MovedPane {
     title: String,
     launch: LaunchSpec,
     exited: bool,
+    waiting: bool,
 }
 
 pub struct Tab {
@@ -116,6 +123,8 @@ pub struct Workspace {
     tab_scroll: ScrollHandle,
     /// 마지막으로 보이게 스크롤한 활성 탭
     scrolled_for: usize,
+    /// 창 위치·크기 ([x, y, 너비, 높이], 최대화) — 다음 실행 때 같은 자리에 (보조 창)
+    pub bounds: Option<([f32; 4], bool)>,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -174,25 +183,26 @@ impl Workspace {
             }
         })
         .detach();
-        // 메인 창 위치·크기 기억 (확인용 숨긴 창은 기록 안 함)
-        if is_main && !std::env::args().any(|a| a == "--dev-offscreen") {
+        // 창 위치·크기 기억: 메인은 native.json, 모든 창은 복원 배치에 (확인용 숨긴 창은 기록 안 함)
+        if crate::persist_enabled() {
             cx.observe_window_bounds(window, |this, window, cx| {
-                let (b, max) = match window.window_bounds() {
-                    WindowBounds::Windowed(b) => (b, false),
-                    WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
-                };
-                if f32::from(b.size.width) < 100.0 || f32::from(b.size.height) < 100.0 {
-                    return;
+                let Some(geo) = window_geo(window) else { return };
+                this.bounds = Some(geo);
+                if this.is_main && !crate::offscreen() {
+                    this.shared.update(cx, |s, _| {
+                        s.prefs.window = Some(geo.0);
+                        s.prefs.maximized = geo.1;
+                    });
                 }
-                let geo = [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)];
-                this.shared.update(cx, |s, _| {
-                    s.prefs.window = Some(geo);
-                    s.prefs.maximized = max;
-                });
             })
             .detach();
         }
+        let sh = shared.clone();
         window.on_window_should_close(cx, move |_, cx| {
+            // 메인을 닫으면 앱이 끝나므로 그 전에 지금 배치(다른 창 포함)를 저장
+            if ws.upgrade().is_some_and(|w| w.read(cx).is_main) {
+                sh.update(cx, |s, cx| s.save_layout_if_changed(cx));
+            }
             let _ = ws.update(cx, |this, cx| {
                 if this.is_main {
                     let s = this.shared.read(cx);
@@ -252,6 +262,7 @@ impl Workspace {
             toast_seq: 0,
             tab_scroll: ScrollHandle::new(),
             scrolled_for: usize::MAX,
+            bounds: window_geo(window),
             _subs: subs,
             _tasks: tasks,
         };
@@ -274,27 +285,122 @@ impl Workspace {
         cx.subscribe_in(view, window, move |this, _view, ev: &TermEvent, window, cx| this.on_term_event(&pid, ev, window, cx))
     }
 
-    pub fn spawn_pane(&mut self, mut spec: LaunchSpec, title: String, window: &mut Window, cx: &mut Context<Self>) -> Result<Pane, String> {
-        let id = uuid::Uuid::new_v4().to_string();
-        self.shared.read(cx).prepare_spawn(&mut spec);
-        let (log_path, look) = {
-            let s = self.shared.read(cx);
-            (if s.cfg.verbose() { s.paths.new_log_file_path(&id).ok() } else { None }, s.look())
-        };
+    /// pane 실행 옵션 (claude 면 hook 알림 변수 + 자동 업데이트 끄기)
+    fn spawn_options(&self, id: &str, spec: &LaunchSpec, cx: &App) -> SpawnOptions {
+        let s = self.shared.read(cx);
+        let log_path = if s.cfg.verbose() { s.paths.new_log_file_path(id).ok() } else { None };
         let mut env = spec.env.clone();
         if spec.is_claude() {
-            env.extend(self.shared.read(cx).hook_env(&id));
+            env.extend(s.hook_env(id));
+            // 예전 기록으로 복원한 세션 등 어디서 만든 실행 정보든 빠짐없이
+            let (k, v) = ssm_core::claude_bin::NO_AUTO_UPDATE_ENV;
+            if !env.iter().any(|(e, _)| e == k) {
+                env.push((k.to_string(), v.to_string()));
+            }
         }
-        let opts = SpawnOptions {
-            program: spec.program.clone(),
-            args: spec.args.clone(),
-            cwd: spec.cwd.clone(),
-            env,
-            env_remove: spec.env_remove.clone(),
-            log_path,
-            rows: 30,
-            cols: 100,
+        SpawnOptions { program: spec.program.clone(), args: spec.args.clone(), cwd: spec.cwd.clone(), env, env_remove: spec.env_remove.clone(), log_path, rows: 30, cols: 100 }
+    }
+
+    /// 차례를 기다리는 pane (프로세스 없이 안내만). 실행 줄 맨 뒤에 넣음
+    fn waiting_pane(&mut self, mut spec: LaunchSpec, title: String, window: &mut Window, cx: &mut Context<Self>) -> Pane {
+        let id = uuid::Uuid::new_v4().to_string();
+        self.shared.read(cx).prepare_spawn(&mut spec);
+        let look = self.shared.read(cx).look();
+        let view = cx.new(|cx| TerminalView::idle(WAIT_TEXT, look, cx));
+        self.shared.update(cx, |s, cx| {
+            s.register_pane(&id, &spec);
+            s.remember_open(&id, &spec, &title);
+            s.enqueue_start(&id);
+            cx.notify();
+        });
+        let sub = self.subscribe_pane(&id, &view, window, cx);
+        Pane { id, view, base_title: title.clone(), title, launch: spec, exited: false, waiting: true, _sub: Some(sub) }
+    }
+
+    /// 대기 pane 을 이제 실행 (이 창에 없으면 아무것도 안 함)
+    pub fn start_waiting(&mut self, pane_id: &str, cx: &mut Context<Self>) {
+        let Some((ti, pi)) = self.find_pane(pane_id) else { return };
+        if !self.tabs[ti].panes[pi].waiting {
+            return;
+        }
+        let (spec, view) = {
+            let p = &self.tabs[ti].panes[pi];
+            (p.launch.clone(), p.view.clone())
         };
+        let opts = self.spawn_options(pane_id, &spec, cx);
+        let r = view.update(cx, |v, cx| v.start(&opts, cx));
+        let p = &mut self.tabs[ti].panes[pi];
+        p.waiting = false;
+        p.exited = r.is_err();
+        let id = pane_id.to_string();
+        self.shared.update(cx, |s, cx| {
+            s.mark_started(&id);
+            if r.is_err() {
+                s.mark_exited(&id);
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// 지금 배치 (복원 기록용). 세션이 아닌 pane 은 세션 id 를 비워 두면 저장할 때 빠짐
+    pub fn snapshot(&self, open: &[ssm_core::OpenSessionEntry]) -> ssm_core::WindowLayout {
+        let entry = |pane_id: &str| {
+            open.iter().find(|e| e.terminal_id == pane_id).cloned().unwrap_or_else(|| ssm_core::OpenSessionEntry {
+                terminal_id: pane_id.to_string(),
+                session_id: String::new(),
+                cwd: String::new(),
+                args: vec![],
+                env: Default::default(),
+                title: String::new(),
+                account_name: String::new(),
+                started_at: String::new(),
+            })
+        };
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| ssm_core::TabLayout { panes: t.panes.iter().map(|p| entry(&p.id)).collect(), ratios: t.ratios.clone(), focused: t.focused, zoomed: t.zoomed, broadcast: t.broadcast })
+            .collect();
+        ssm_core::WindowLayout { is_main: self.is_main, bounds: self.bounds.map(|b| b.0), maximized: self.bounds.is_some_and(|b| b.1), active_tab: self.active, tabs }
+    }
+
+    /// 지난번 배치대로 탭·분할을 만들고 pane 은 모두 대기로 (왼쪽 탭·왼쪽 pane 부터 실행 줄에)
+    pub fn restore_tabs(&mut self, wl: &ssm_core::WindowLayout, window: &mut Window, cx: &mut Context<Self>) {
+        for t in &wl.tabs {
+            let mut panes: Vec<Pane> = vec![];
+            for e in &t.panes {
+                let (spec, title) = self.shared.read(cx).spec_from_entry(e);
+                let mut titles = self.all_titles();
+                titles.extend(panes.iter().map(|p| p.title.clone()));
+                let title = dedupe_title(&title, &titles);
+                panes.push(self.waiting_pane(spec, title, window, cx));
+            }
+            if panes.is_empty() {
+                continue;
+            }
+            for p in &panes {
+                p.view.update(cx, |v, _| v.route_input = t.broadcast);
+            }
+            let id = self.shared.update(cx, |s, _| s.alloc_id());
+            let mut tab = Tab { id, panes, ratios: t.ratios.clone(), focused: t.focused, zoomed: t.zoomed, broadcast: t.broadcast };
+            tab.normalize();
+            self.tabs.push(tab);
+        }
+        self.active = wl.active_tab.min(self.tabs.len().saturating_sub(1));
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    pub fn spawn_pane(&mut self, mut spec: LaunchSpec, title: String, window: &mut Window, cx: &mut Context<Self>) -> Result<Pane, String> {
+        // Claude Code 점검·업데이트 중이면 끝난 뒤 차례로 (exe 를 바꿔 끼우는 도중에 띄우지 않게)
+        if spec.is_claude() && !self.shared.read(cx).gate_open() {
+            return Ok(self.waiting_pane(spec, title, window, cx));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.shared.read(cx).prepare_spawn(&mut spec);
+        let look = self.shared.read(cx).look();
+        let opts = self.spawn_options(&id, &spec, cx);
         let view = cx.new(|cx| TerminalView::new(&opts, look, window, cx));
         let view = match view.read(cx).error.clone() {
             Some(e) => return Err(e),
@@ -306,7 +412,7 @@ impl Workspace {
             cx.notify();
         });
         let sub = self.subscribe_pane(&id, &view, window, cx);
-        Ok(Pane { id, view, base_title: title.clone(), title, launch: spec, exited: false, _sub: Some(sub) })
+        Ok(Pane { id, view, base_title: title.clone(), title, launch: spec, exited: false, waiting: false, _sub: Some(sub) })
     }
 
     fn adopt_tab(&mut self, moved: Vec<MovedPane>, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,7 +420,7 @@ impl Workspace {
             .into_iter()
             .map(|m| {
                 let sub = self.subscribe_pane(&m.id, &m.view, window, cx);
-                Pane { id: m.id, view: m.view, base_title: m.base_title, title: m.title, launch: m.launch, exited: m.exited, _sub: Some(sub) }
+                Pane { id: m.id, view: m.view, base_title: m.base_title, title: m.title, launch: m.launch, exited: m.exited, waiting: m.waiting, _sub: Some(sub) }
             })
             .collect();
         if panes.is_empty() {
@@ -328,7 +434,7 @@ impl Workspace {
     }
 
     fn take_pane(p: Pane) -> MovedPane {
-        MovedPane { id: p.id, view: p.view, base_title: p.base_title, title: p.title, launch: p.launch, exited: p.exited }
+        MovedPane { id: p.id, view: p.view, base_title: p.base_title, title: p.title, launch: p.launch, exited: p.exited, waiting: p.waiting }
     }
 
     fn all_titles(&self) -> Vec<String> {
@@ -478,7 +584,7 @@ impl Workspace {
                 self.tabs[ti].panes[pi].exited = true;
                 let id = pane_id.to_string();
                 self.shared.update(cx, |s, cx| {
-                    s.exited.insert(id);
+                    s.mark_exited(&id);
                     cx.notify();
                 });
             }
@@ -599,6 +705,12 @@ impl Workspace {
                     }
                 }
                 crate::shared::WsCmd::StopFlash => crate::stop_flash(window),
+                crate::shared::WsCmd::StartPane(id) => self.start_waiting(&id, cx),
+                crate::shared::WsCmd::Alert(text) => {
+                    if self.is_main {
+                        crate::dialogs::alert(window, cx, &text);
+                    }
+                }
                 crate::shared::WsCmd::AskUpdate => {
                     if self.is_main {
                         self.ask_update(window, cx);
@@ -836,7 +948,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn move_tab(&mut self, from: usize, to: usize) {
+    pub(crate) fn move_tab(&mut self, from: usize, to: usize) {
         if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
             return;
         }
@@ -849,7 +961,7 @@ impl Workspace {
     }
 
     /// 탭 from 을 탭 into 에 분할로 합치기 (pane 합 3 이하)
-    fn merge_tab(&mut self, from: usize, into: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn merge_tab(&mut self, from: usize, into: usize, window: &mut Window, cx: &mut Context<Self>) {
         if from == into || from >= self.tabs.len() || into >= self.tabs.len() {
             return;
         }
@@ -872,7 +984,7 @@ impl Workspace {
     }
 
     /// pane 을 빼서 새 탭으로
-    fn pane_to_new_tab(&mut self, ti: usize, pi: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pane_to_new_tab(&mut self, ti: usize, pi: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(t) = self.tabs.get_mut(ti) else { return };
         if t.panes.len() < 2 {
             return;
@@ -972,7 +1084,7 @@ impl Workspace {
         self.open(spec, title, new_window, window, cx);
     }
 
-    fn set_ratio(&mut self, ti: usize, divider: usize, frac: f32) {
+    pub(crate) fn set_ratio(&mut self, ti: usize, divider: usize, frac: f32) {
         let Some(t) = self.tabs.get_mut(ti) else { return };
         if divider + 1 >= t.ratios.len() {
             return;
@@ -1539,6 +1651,12 @@ impl Workspace {
             row = row.child("세션을 열면 사용량이 표시됩니다");
         }
         row = row.child(div().flex_1());
+        // Claude Code 점검·업데이트 중이거나 세션을 차례로 여는 중
+        match (s.bin.phase.label(), s.waiting_count()) {
+            (Some(l), _) => row = row.child(div().text_color(pal.accent).child(l)),
+            (None, n) if n > 0 => row = row.child(div().text_color(pal.accent).child(format!("세션 {n}개 차례로 여는 중…"))),
+            _ => {}
+        }
         if self.tabs.get(self.active).is_some_and(|t| t.broadcast) {
             row = row.child(div().text_color(pal.danger).child("● 브로드캐스트"));
         }
@@ -1699,6 +1817,41 @@ impl Render for Workspace {
 }
 
 // ───────── 작은 부품 ─────────
+
+/// 창 위치·크기 ([x, y, 너비, 높이], 최대화). 너무 작으면(최소화 등) None
+fn window_geo(window: &Window) -> Option<([f32; 4], bool)> {
+    let (b, max) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+    };
+    if f32::from(b.size.width) < 100.0 || f32::from(b.size.height) < 100.0 {
+        return None;
+    }
+    Some(([f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)], max))
+}
+
+/// 지난번 보조 창을 같은 자리에 다시 열고 탭·분할을 대기 pane 으로 채움 (지금 바로, 실행 줄 순서를 지키려고)
+pub fn open_restored_window(shared: Entity<Shared>, wl: ssm_core::WindowLayout, cx: &mut App) {
+    let mut opts = crate::window_options(false, cx);
+    if !crate::offscreen() {
+        if let Some([x, y, w, h]) = wl.bounds {
+            let b = Bounds::new(point(px(x), px(y)), size(px(w.max(640.0)), px(h.max(400.0))));
+            let probe = Bounds::new(b.origin, size(px(200.0), px(60.0)));
+            if cx.displays().iter().any(|d| d.bounds().intersects(&probe)) {
+                opts.window_bounds = Some(if wl.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) });
+            }
+        }
+    }
+    if let Ok((h, _)) = gpui_kit::open_window(opts, cx, move |window, cx| {
+        cx.new(|cx| {
+            let mut ws = Workspace::new(shared, false, vec![], window, cx);
+            ws.restore_tabs(&wl, window, cx);
+            ws
+        })
+    }) {
+        crate::place_offscreen(h, -3500, cx);
+    }
+}
 
 /// 사이드바 너비 끌기 표식
 #[derive(Clone)]

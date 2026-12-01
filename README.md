@@ -21,7 +21,7 @@ Claude Code 세션을 탭으로 다루는 Windows 데스크톱 앱입니다.
 - 최상위 폴더 지정: 그 아래 폴더의 프로젝트를 한 덩어리로 묶어 보여 줌 (2단, 같은 단끼리 끌어서 순서 바꾸기)
 - 더블클릭으로 이어서 열기, 이미 열린 세션은 그 탭으로 이동
 - 다른 모델·계정·권한 모드로 재개, 갈래치기(대화를 복사한 새 세션)
-- 앱을 껐다 켜면 열려 있던 세션을 다시 엶 (비정상 종료·Windows 업데이트 재부팅 포함)
+- 앱을 껐다 켜면 창·탭 순서·분할·활성 탭까지 그대로 다시 엶. 왼쪽 탭부터 하나씩 차례로 띄움 (비정상 종료·Windows 업데이트 재부팅 포함)
 - 첫 메시지 전 새 세션도 사이드바에 표시, Claude가 붙인 자동 제목 표시
 - 탭 이름과 세션 이름이 서로 따라감
 
@@ -38,6 +38,7 @@ Claude Code 세션을 탭으로 다루는 Windows 데스크톱 앱입니다.
 
 **그 밖에**
 - 여러 계정(CLAUDE_CONFIG_DIR) 관리와 계정별 사용량(5시간·주간 한도) 표시
+- Claude Code 업데이트는 앱이 한 번만: 세션마다 하던 자동 업데이트를 끄고(`DISABLE_AUTOUPDATER`), 켤 때와 6시간마다 `claude update` 를 한 번 실행. 그동안 새 세션은 기다렸다가 열림. `claude.exe` 가 사라졌으면 받아 둔 원본(`~/.local/share/claude/versions`)으로 되살리고 남은 업데이트 파일을 정리 (설정 왼쪽 아래 "Claude Code 업데이트")
 - 다크 테마 24종, 글꼴 선택(내장 + 설치된 글꼴), 터미널 줄 간격·자간
 - 단축키 바꾸기 (설정 → 단축키)
 - 훅·플러그인·스킬·MCP 보기 (설정 → Claude 구성, 프로젝트·세션 우클릭 → 이 프로젝트 구성). 항목마다 전역·레포·플러그인 출처 표시
@@ -65,7 +66,7 @@ Claude Code 세션을 탭으로 다루는 Windows 데스크톱 앱입니다.
 
 ## 데이터
 
-설정은 `~/.simple-claude-manager/`(`config.json`, `native.json`, `open-sessions.json`)에, 세션 이름·라벨·즐겨찾기·계정은 `~/.claude/` 아래 JSON 파일에 저장합니다. 예전 앱과 같은 파일을 그대로 씁니다.
+설정은 `~/.simple-claude-manager/`(`config.json`, `native.json`, `open-layout.json`, `open-sessions.json`)에, 세션 이름·라벨·즐겨찾기·계정은 `~/.claude/` 아래 JSON 파일에 저장합니다. 예전 앱과 같은 파일을 그대로 씁니다.
 
 Tabsy가 연 세션에는 상태 표시용 hook 설정(`--settings`)을 붙입니다. 사용자의 Claude Code 설정 파일은 고치지 않습니다.
 

@@ -111,21 +111,14 @@ const SB_W: f32 = 8.0;
 const PAD: f32 = 8.0;
 
 impl TerminalView {
-    /// 실행에 실패하면 `error` 에 이유가 남음 (부른 쪽이 확인하고 버림)
-    pub fn new(opts: &SpawnOptions, look: TermLook, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// PTY 출력 알림 통로와 그걸 받아 다시 그리는 작업.
+    /// 출력이 오면 잠깐 모았다가 다시 그림 (한 화면을 여러 조각으로 보내는 경우가 많아 깜빡임 방지).
+    /// 창에 묶지 않음: 탭을 다른 창으로 옮겨도 계속 받음
+    fn output_pump(cx: &mut Context<Self>) -> (ssm_term::Notify, Task<()>) {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
         let notify: ssm_term::Notify = std::sync::Arc::new(move || {
             let _ = tx.unbounded_send(());
         });
-        let (term, error) = match Terminal::spawn(opts, notify.clone()) {
-            Ok(t) => (t, None),
-            Err(e) => {
-                let fallback = SpawnOptions { program: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()], log_path: None, ..opts.clone() };
-                (Terminal::spawn(&fallback, notify).expect("cmd.exe 실행 실패"), Some(e))
-            }
-        };
-        // PTY 출력이 오면 잠깐 모았다가 다시 그림 (한 화면을 여러 조각으로 보내는 경우가 많아 깜빡임 방지)
-        // 창에 묶지 않음: 탭을 다른 창으로 옮겨도 계속 받음
         let pump = cx.spawn(async move |this, cx| {
             while rx.next().await.is_some() {
                 cx.background_executor().timer(Duration::from_millis(4)).await;
@@ -135,6 +128,57 @@ impl TerminalView {
                 }
             }
         });
+        (notify, pump)
+    }
+
+    /// 실행에 실패하면 `error` 에 이유가 남음 (부른 쪽이 확인하고 버림)
+    pub fn new(opts: &SpawnOptions, look: TermLook, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (notify, pump) = Self::output_pump(cx);
+        let (term, error) = match Terminal::spawn(opts, notify.clone()) {
+            Ok(t) => (t, None),
+            Err(e) => {
+                let fallback = SpawnOptions { program: "cmd.exe".into(), args: vec!["/c".into(), "exit".into()], log_path: None, ..opts.clone() };
+                (Terminal::spawn(&fallback, notify).expect("cmd.exe 실행 실패"), Some(e))
+            }
+        };
+        Self::with_term(term, error, pump, look, cx)
+    }
+
+    /// 프로세스 없이 안내 글만 띄운 대기 화면 (차례가 되면 `start`)
+    pub fn idle(text: &str, look: TermLook, cx: &mut Context<Self>) -> Self {
+        let term = Terminal::idle(100, 30);
+        term.print_notice(text);
+        Self::with_term(term, None, Task::ready(()), look, cx)
+    }
+
+    /// 프로세스가 없는 대기 화면인지
+    pub fn is_idle(&self) -> bool {
+        self.term.is_idle()
+    }
+
+    /// 대기 화면에서 실제 프로그램 실행 (지금 화면 크기 그대로). 실패하면 대기 화면에 이유를 찍음
+    pub fn start(&mut self, opts: &SpawnOptions, cx: &mut Context<Self>) -> Result<(), String> {
+        let (cols, rows) = self.term.grid_size();
+        let opts = SpawnOptions { cols: cols as u16, rows: rows as u16, ..opts.clone() };
+        let (notify, pump) = Self::output_pump(cx);
+        match Terminal::spawn(&opts, notify) {
+            Ok(t) => {
+                self.term = t;
+                self._pump = pump;
+                self.pending_resize = None;
+                cx.notify();
+                Ok(())
+            }
+            Err(e) => {
+                self.term.print_notice(&format!("\r\n\x1b[31m실행 실패: {e}\x1b[0m\r\n"));
+                self.error = Some(e.clone());
+                cx.notify();
+                Err(e)
+            }
+        }
+    }
+
+    fn with_term(term: Terminal, error: Option<String>, pump: Task<()>, look: TermLook, cx: &mut Context<Self>) -> Self {
         Self {
             term,
             error,

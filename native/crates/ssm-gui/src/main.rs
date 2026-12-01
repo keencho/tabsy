@@ -48,6 +48,16 @@ pub fn offscreen() -> bool {
     std::env::args().any(|a| a == "--dev-offscreen")
 }
 
+/// 개발판을 테스트용 홈(`TABSY_TEST_HOME`)으로 띄웠는지 (가짜 claude 로 앱 끝까지 돌리는 테스트)
+pub fn test_home() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("TABSY_TEST_HOME").is_some_and(|h| !h.is_empty())
+}
+
+/// 열린 세션 기록·복원·Claude Code 점검을 할지. 확인용 숨긴 창은 사용자 기록을 건드리지 않음 (테스트 홈이면 함)
+pub fn persist_enabled() -> bool {
+    !offscreen() || test_home()
+}
+
 /// 창 옵션 (메인 1280×800, 다른 창 1100×720)
 pub fn window_options(main: bool, cx: &mut App) -> WindowOptions {
     let off = offscreen();
@@ -124,16 +134,18 @@ fn main() {
         let sh = shared.clone();
         let (handle, ws) = gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| Workspace::new(sh, true, vec![], window, cx))).expect("창 열기 실패");
         place_offscreen(handle, -6000, cx);
-        // 지난번 열려 있던 세션 다시 열기 (확인용 숨긴 창은 안 함)
-        if !offscreen() {
-            let _ = handle.update(cx, |_, window, cx| {
-                let list = shared.update(cx, |s, _| s.take_restore());
-                ws.update(cx, |w, cx| {
-                    for (spec, title) in list {
-                        w.open_tab(spec, title, window, cx);
-                    }
-                });
-            });
+        // 지난번 창·탭·분할 그대로 다시 열기 (확인용 숨긴 창은 안 함).
+        // 틀(탭·분할·보조 창)을 먼저 다 만들고 pane 은 대기로 둔 뒤, Claude Code 점검이 끝나면
+        // 메인 창 왼쪽 탭부터 한 개씩 차례로 실행 (claude 여럿이 한꺼번에 뜨며 서로 부딪히지 않게)
+        let layout = shared.update(cx, |s, _| s.take_restore());
+        if let Some(layout) = layout {
+            let mut windows = layout.windows.into_iter();
+            if let Some(main_layout) = windows.next() {
+                let _ = handle.update(cx, |_, window, cx| ws.update(cx, |w, cx| w.restore_tabs(&main_layout, window, cx)));
+            }
+            for wl in windows {
+                workspace::open_restored_window(shared.clone(), wl, cx);
+            }
         }
         let _ = handle.update(cx, |_, window, cx| dev_args(&ws, window, cx));
     });

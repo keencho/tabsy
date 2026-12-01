@@ -46,7 +46,13 @@ impl Paths {
     }
 
     /// 실제 사용자 홈(`dirs::home_dir`)으로 `Paths` 를 만든다.
+    /// 개발판(디버그 빌드)만: `TABSY_TEST_HOME` 이 있으면 그 폴더를 홈으로 (실제 앱 끝까지 돌리는 테스트용)
     pub fn detect() -> Result<Self, String> {
+        if cfg!(debug_assertions) {
+            if let Some(h) = std::env::var_os("TABSY_TEST_HOME").filter(|h| !h.is_empty()) {
+                return Ok(Self::new(PathBuf::from(h)));
+            }
+        }
         dirs::home_dir()
             .map(Self::new)
             .ok_or_else(|| "Cannot find home directory".to_string())
@@ -144,6 +150,21 @@ pub(crate) fn write_json_pretty<T: Serialize + ?Sized>(p: &Path, v: &T) -> Resul
     ensure_parent(p);
     let json = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
     fs::write(p, json).map_err(|e| e.to_string())
+}
+
+/// pretty JSON 을 옆 임시 파일에 다 쓴 뒤 이름을 바꿔 끼운다.
+/// 쓰는 도중 앱이 꺼져도 원래 파일은 온전하게 남는다 (반쯤 쓴 파일을 읽을 일이 없음).
+pub(crate) fn write_json_atomic<T: Serialize + ?Sized>(p: &Path, v: &T) -> Result<(), String> {
+    ensure_parent(p);
+    let json = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, p).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 /// compact JSON 으로 쓴다 (부모 폴더가 없으면 만든다).

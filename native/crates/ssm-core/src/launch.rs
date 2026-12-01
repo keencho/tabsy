@@ -192,6 +192,8 @@ impl Paths {
         let (program, mut args) = claude.command_prefix();
         args.extend(claude_args(session_id, model, skip_permissions));
         let mut env = vec![("TERM".to_string(), "xterm-256color".to_string())];
+        // 세션마다 스스로 업데이트하다 claude.exe 바꿔 끼우기가 부딪히지 않게 (업데이트는 앱이 한 번만)
+        env.push((crate::claude_bin::NO_AUTO_UPDATE_ENV.0.to_string(), crate::claude_bin::NO_AUTO_UPDATE_ENV.1.to_string()));
         if let Some(dir) = self.account_config_dir(account) {
             let _ = fs::create_dir_all(&dir);
             env.push((
@@ -368,6 +370,23 @@ mod tests {
             "CLAUDE_CONFIG_DIR".into(),
             dir.to_string_lossy().to_string()
         )));
+    }
+
+    #[test]
+    fn every_session_command_disables_auto_update() {
+        let t = TempHome::new();
+        let p = t.paths();
+        let exe = ClaudeExe { path: None, kind: ClaudeKind::Direct };
+        for acc in [Account::default_account(), Account::named("work")] {
+            let c = p.build_claude_command(&exe, Some("s"), None, false, &acc);
+            assert!(c.env.contains(&("DISABLE_AUTOUPDATER".into(), "1".into())), "{:?}", c.env);
+            // 실제로 띄우는 Command 에도
+            let std = c.to_std_command();
+            assert!(std.get_envs().any(|(k, v)| k == "DISABLE_AUTOUPDATER" && v.is_some_and(|v| v == "1")));
+        }
+        // claude update 까지 막는 변수는 쓰지 않음
+        let c = p.build_claude_command(&exe, None, None, false, &Account::default_account());
+        assert!(c.env.iter().all(|(k, _)| k != "DISABLE_UPDATES"));
     }
 
     #[test]

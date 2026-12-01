@@ -117,10 +117,8 @@ pub fn resolve_account_name_with(
     DEFAULT_ACCOUNT_NAME.to_string()
 }
 
-/// `claude auth status` 를 창 없이 실행한다. `config_dir` 가 있으면 `CLAUDE_CONFIG_DIR` 로 넘긴다.
-/// 출력이 JSON 이 아니면(로그인 안 됨 등) `logged_in=false`.
-pub fn run_claude_auth_status(config_dir: Option<&Path>) -> Result<AccountAuthInfo, String> {
-    let exe = find_claude();
+/// `claude auth status` 명령 (창 없이, 자동 업데이트 끔: 계정마다 병렬로 돌아서 업데이트가 부딪히지 않게)
+pub fn auth_status_command(exe: &crate::launch::ClaudeExe, config_dir: Option<&Path>) -> std::process::Command {
     let (program, mut args) = exe.command_prefix();
     args.push("auth".into());
     args.push("status".into());
@@ -129,6 +127,7 @@ pub fn run_claude_auth_status(config_dir: Option<&Path>) -> Result<AccountAuthIn
     for k in inherited_env_to_remove() {
         cmd.env_remove(k);
     }
+    cmd.env(crate::claude_bin::NO_AUTO_UPDATE_ENV.0, crate::claude_bin::NO_AUTO_UPDATE_ENV.1);
     if let Some(dir) = config_dir {
         cmd.env("CLAUDE_CONFIG_DIR", dir);
     }
@@ -138,7 +137,13 @@ pub fn run_claude_auth_status(config_dir: Option<&Path>) -> Result<AccountAuthIn
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(crate::launch::CREATE_NO_WINDOW);
     }
-    let output = cmd
+    cmd
+}
+
+/// `claude auth status` 를 창 없이 실행한다. `config_dir` 가 있으면 `CLAUDE_CONFIG_DIR` 로 넘긴다.
+/// 출력이 JSON 이 아니면(로그인 안 됨 등) `logged_in=false`.
+pub fn run_claude_auth_status(config_dir: Option<&Path>) -> Result<AccountAuthInfo, String> {
+    let output = auth_status_command(&find_claude(), config_dir)
         .output()
         .map_err(|e| format!("claude auth status 실행 실패: {}", e))?;
     Ok(parse_auth_status(&String::from_utf8_lossy(&output.stdout)))
@@ -432,6 +437,17 @@ impl Paths {
 mod tests {
     use super::*;
     use crate::paths::test_util::TempHome;
+
+    #[test]
+    fn auth_status_runs_without_auto_update() {
+        let exe = crate::launch::ClaudeExe { path: None, kind: crate::launch::ClaudeKind::Direct };
+        let cmd = auth_status_command(&exe, Some(Path::new("C:\\acc")));
+        let envs: Vec<(String, Option<String>)> = cmd.get_envs().map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|v| v.to_string_lossy().to_string()))).collect();
+        assert!(envs.contains(&("DISABLE_AUTOUPDATER".into(), Some("1".into()))), "{envs:?}");
+        assert!(envs.contains(&("CLAUDE_CONFIG_DIR".into(), Some("C:\\acc".into()))));
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(args, ["auth", "status"]);
+    }
 
     #[test]
     fn accounts_default_correction() {

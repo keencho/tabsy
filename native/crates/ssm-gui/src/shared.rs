@@ -1,7 +1,7 @@
 //! 모든 창이 같이 쓰는 상태: 세션 데이터 · 사용량 · 백그라운드 작업 · 설정 · 닫은 탭.
 
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use ssm_core::{Account, AccountOauthUsage, AppConfig, ClaudeExe, OauthUsage, Paths, SessionInfo, SessionUsage, UsageReport};
@@ -62,6 +62,91 @@ pub enum WsCmd {
     AskUpdate,
     /// 모든 창의 작업 표시줄 깜빡임 끄기 (Tabsy 창이 앞으로 옴)
     StopFlash,
+    /// 차례를 기다리던 pane 을 이제 실행 (그 pane 이 있는 창이 처리)
+    StartPane(String),
+    /// 메인 창에 알림 창 띄우기
+    Alert(String),
+}
+
+/// 순서대로 열 때 앞 pane 의 SessionStart 를 기다리는 최대 시간
+pub const START_GAP_MAX: Duration = Duration::from_secs(5);
+/// claude 가 스스로 끝난 pane 을 다음 실행 때 다시 열지 않기까지 기다리는 시간.
+/// Windows 종료·재부팅 때는 claude 가 Tabsy 보다 먼저 끝날 수 있어서, 막 끝난 pane 은 잠깐 복원 기록에 남겨 둠
+pub const EXITED_GRACE: Duration = Duration::from_secs(15);
+
+/// Claude Code 실행 파일 점검 상태. 점검·업데이트 중에는 claude 를 새로 띄우지 않고 기다림
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum BinPhase {
+    /// 다른 Tabsy 가 점검하는 중이라 차례를 기다림
+    WaitingLock,
+    #[default]
+    Checking,
+    Updating,
+    Ready,
+    /// 점검이 끝났지만 claude 를 쓸 수 없음 (그래도 실행은 해 봄)
+    Broken(String),
+}
+
+#[derive(Default)]
+pub struct BinState {
+    pub phase: BinPhase,
+    pub version: Option<String>,
+    /// 마지막 점검 결과 한 줄
+    pub message: Option<String>,
+    pub last: Option<ssm_core::claude_bin::MaintainReport>,
+    /// 쓸 수 없다는 알림을 이미 띄움 (다시 정상이 되면 풀림)
+    alerted: bool,
+}
+
+impl BinPhase {
+    pub fn label(&self) -> Option<&'static str> {
+        match self {
+            BinPhase::WaitingLock => Some("Claude Code 점검 차례를 기다리는 중…"),
+            BinPhase::Checking => Some("Claude Code 점검 중…"),
+            BinPhase::Updating => Some("Claude Code 업데이트 중…"),
+            BinPhase::Ready | BinPhase::Broken(_) => None,
+        }
+    }
+}
+
+/// 점검 결과 한 줄 요약
+fn bin_summary(r: &ssm_core::claude_bin::MaintainReport) -> String {
+    let mut parts = vec![];
+    // 버전 자체는 따로 보여 주므로, 바뀌었을 때만
+    if let (Some(a), Some(b)) = (&r.version_before, &r.version) {
+        if a != b {
+            parts.push(format!("{a} → {b} 업데이트됨"));
+        }
+    }
+    if !r.repaired.is_empty() {
+        parts.push(format!("실행 파일 되살림 ({})", r.repaired.join(", ")));
+    }
+    if !r.cleaned.removed.is_empty() {
+        parts.push(format!("남은 업데이트 파일 {}개 정리", r.cleaned.removed.len()));
+    }
+    if let Some(u) = r.update.as_ref().filter(|u| !u.success) {
+        parts.push(if u.gave_up_waiting { "업데이트가 오래 걸려 기다리기를 그만둠".to_string() } else { "업데이트 실패".to_string() });
+    }
+    if let Some(b) = &r.broken {
+        parts.push(b.clone());
+    }
+    if r.lock_timeout {
+        parts.push("다른 Tabsy 가 점검 중이라 건너뜀".into());
+    }
+    parts.join(" · ")
+}
+
+/// claude 실행 파일: PATH 에서 찾고, 없는데 네이티브 설치면(업데이트가 꼬여 claude.exe 만 사라진 경우) 그 자리를 씀
+/// (점검이 끝나기 전에는 띄우지 않으니, 되살린 뒤 그 경로로 실행됨)
+pub fn pick_claude_exe(home: &std::path::Path) -> ClaudeExe {
+    let found = ssm_core::find_claude();
+    if found.path.is_none() {
+        let d = ssm_core::claude_bin::BinDirs::for_home(home);
+        if d.is_native_install() {
+            return ClaudeExe { path: Some(d.exe()), kind: ssm_core::ClaudeKind::Direct };
+        }
+    }
+    found
 }
 
 /// hook 으로 받은 pane 상태 (탭 점)
@@ -183,8 +268,22 @@ pub struct Shared {
     pub open: Vec<ssm_core::OpenSessionEntry>,
     /// 프로그램이 끝난 pane
     pub exited: HashSet<String>,
-    /// 지난번 실행에서 열려 있던 세션 (시작할 때 한 번 꺼내 씀)
-    restore_pending: Vec<ssm_core::OpenSessionEntry>,
+    /// pane 이 끝난 시각 (복원 기록에서 빼는 시점)
+    exited_at: HashMap<String, Instant>,
+    /// 지난번 실행의 창·탭 배치 (시작할 때 한 번 꺼내 씀)
+    restore_layout: Option<ssm_core::OpenLayout>,
+    /// 시작 복원이 끝나 배치를 저장해도 됨 (그 전에 빈 배치로 덮지 않게)
+    layout_ready: bool,
+    /// 마지막으로 저장한 배치 (바뀔 때만 저장)
+    last_layout: Option<ssm_core::OpenLayout>,
+    /// Claude Code 실행 파일 점검 상태
+    pub bin: BinState,
+    /// 실행 차례를 기다리는 pane (앞부터)
+    start_queue: VecDeque<String>,
+    /// 아직 실행 안 한 대기 pane
+    waiting: HashSet<String>,
+    /// 지금 막 실행한 pane 과 그 시각 (SessionStart 가 오면 다음)
+    starting: Option<(String, Instant)>,
     /// 지금 활성 탭의 세션 (사이드바 강조)
     pub active_session: Option<String>,
     /// 세션 목록을 다시 읽은 횟수 (탭 자동 제목이 따라갈 때 씀)
@@ -221,6 +320,10 @@ impl Shared {
                 if this
                     .update(cx, |this, cx| {
                         let mut changed = this.handle_bg();
+                        // 대기 pane 을 순서대로 하나씩 실행
+                        changed |= this.pump_starts();
+                        // 창·탭 배치가 바뀌었으면 저장 (Tabsy 업데이트로 끝나기 직전에도 여기서 먼저 저장됨)
+                        this.save_layout_if_changed(cx);
                         this.update_wanted();
                         // 10초마다, 대화 전 세션이 있으면 3초마다 (첫 메시지 뒤 목록에 올라오는 걸 빨리 반영)
                         if ticks % 25 == 0 || (ticks % 8 == 0 && !this.pending_sessions().is_empty()) {
@@ -244,7 +347,7 @@ impl Shared {
         });
         let (oauth, multi) = paths.restore_oauth_caches();
         let mut s = Self {
-            exe: ssm_core::find_claude(),
+            exe: pick_claude_exe(&paths.home),
             pal: Pal::new(theme),
             theme,
             cfg,
@@ -260,15 +363,15 @@ impl Shared {
             size_rev: 0,
             open: vec![],
             exited: HashSet::new(),
-            restore_pending: if crate::offscreen() {
-                // 확인용 숨긴 창은 사용자 기록을 건드리지 않음
-                vec![]
-            } else {
-                // 이번 실행 기록은 빈 상태에서 시작 (옛 앱과 같음)
-                let prev = paths.load_open_sessions();
-                let _ = paths.save_open_sessions(&[]);
-                prev
-            },
+            exited_at: HashMap::new(),
+            // 확인용 숨긴 창은 사용자 기록을 건드리지 않음
+            restore_layout: crate::persist_enabled().then(|| paths.load_last_layout()),
+            layout_ready: false,
+            last_layout: None,
+            bin: BinState::default(),
+            start_queue: VecDeque::new(),
+            waiting: HashSet::new(),
+            starting: None,
             active_session: None,
             data_rev: 0,
             cmds: vec![],
@@ -396,6 +499,15 @@ impl Shared {
                     }
                 }
                 bg::Msg::Error(e) => eprintln!("{e}"),
+                bg::Msg::BinStage(st) => {
+                    use ssm_core::claude_bin::Stage;
+                    self.bin.phase = match st {
+                        Stage::WaitingLock => BinPhase::WaitingLock,
+                        Stage::Checking => BinPhase::Checking,
+                        Stage::Updating => BinPhase::Updating,
+                    };
+                }
+                bg::Msg::BinDone(r) => self.on_bin_done(*r),
             }
         }
         changed
@@ -421,6 +533,7 @@ impl Shared {
     }
 
     pub fn unregister_pane(&mut self, pane_id: &str) {
+        self.waiting.remove(pane_id);
         self.tracked.remove(pane_id);
         self.probes.remove(pane_id);
         // 닫힌 pane 의 권한 요청·완료 표시도 지움 (안 지우면 작업 표시줄 뱃지에 계속 남음)
@@ -530,60 +643,153 @@ impl Shared {
             account_name: account,
             started_at: chrono::Utc::now().to_rfc3339(),
         });
-        self.save_open();
     }
 
     /// 사용자가 직접 닫은 pane: 다음 실행 때 복원하지 않음
     pub fn forget_open(&mut self, pane_id: &str) {
-        let before = self.open.len();
         self.open.retain(|e| e.terminal_id != pane_id);
         self.exited.remove(pane_id);
-        if self.open.len() != before {
-            self.save_open();
-        }
+        self.exited_at.remove(pane_id);
+        self.waiting.remove(pane_id);
     }
 
-    fn save_open(&self) {
-        if !crate::offscreen() {
-            let _ = self.paths.save_open_sessions(&self.open);
-        }
+    /// pane 의 프로그램이 끝남
+    pub fn mark_exited(&mut self, pane_id: &str) {
+        self.exited.insert(pane_id.to_string());
+        self.exited_at.entry(pane_id.to_string()).or_insert_with(Instant::now);
     }
 
-    /// 지난번 열려 있던 세션 → 다시 띄울 실행 정보 (설정이 켜져 있고 대화 파일이 있는 것만)
-    pub fn take_restore(&mut self) -> Vec<(LaunchSpec, String)> {
-        let pending = std::mem::take(&mut self.restore_pending);
+    /// 지난번 창·탭 배치 (설정이 켜져 있고 대화 파일이 있는 세션만). 한 번만 꺼냄
+    pub fn take_restore(&mut self) -> Option<ssm_core::OpenLayout> {
+        self.layout_ready = true;
+        let layout = self.restore_layout.take()?;
         if !self.cfg.restore_sessions() {
-            return vec![];
+            return None;
         }
-        let mut seen = HashSet::new();
-        let mut out = vec![];
-        for e in pending {
-            if !seen.insert(e.session_id.clone()) || !self.paths.session_jsonl_exists(&e.session_id) {
-                continue;
-            }
-            let account = if e.account_name.is_empty() { ssm_core::DEFAULT_ACCOUNT_NAME.to_string() } else { e.account_name.clone() };
-            if let Some(acc) = self.account(&account) {
-                self.paths.ensure_claude_theme(acc, self.claude_theme());
-            }
-            let (program, mut args) = self.exe.command_prefix();
-            args.extend(e.args.iter().cloned());
-            args.push("--resume".into());
-            args.push(e.session_id.clone());
-            let mut env = vec![("TERM".to_string(), "xterm-256color".to_string())];
-            env.extend(e.env.iter().map(|(k, v)| (k.clone(), v.clone())));
-            let spec = LaunchSpec {
-                program,
-                args,
-                cwd: (!e.cwd.is_empty()).then(|| e.cwd.clone()),
-                env,
-                env_remove: ssm_core::inherited_env_to_remove(),
-                account: Some(account),
-                session_id: Some(e.session_id.clone()),
-            };
-            let title = if e.title.is_empty() { "claude".to_string() } else { e.title.clone() };
-            out.push((spec, title));
+        let paths = self.paths.clone();
+        Some(layout.sanitize(|e| paths.session_jsonl_exists(&e.session_id)))
+    }
+
+    /// 복원 기록 한 줄 → 다시 띄울 실행 정보와 제목
+    pub fn spec_from_entry(&self, e: &ssm_core::OpenSessionEntry) -> (LaunchSpec, String) {
+        let account = if e.account_name.is_empty() { ssm_core::DEFAULT_ACCOUNT_NAME.to_string() } else { e.account_name.clone() };
+        if let Some(acc) = self.account(&account) {
+            self.paths.ensure_claude_theme(acc, self.claude_theme());
         }
-        out
+        let (program, mut args) = self.exe.command_prefix();
+        args.extend(e.args.iter().cloned());
+        args.push("--resume".into());
+        args.push(e.session_id.clone());
+        let mut env = vec![("TERM".to_string(), "xterm-256color".to_string())];
+        env.extend(e.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let spec = LaunchSpec {
+            program,
+            args,
+            cwd: (!e.cwd.is_empty()).then(|| e.cwd.clone()),
+            env,
+            env_remove: ssm_core::inherited_env_to_remove(),
+            account: Some(account),
+            session_id: Some(e.session_id.clone()),
+        };
+        let title = if e.title.is_empty() { "claude".to_string() } else { e.title.clone() };
+        (spec, title)
+    }
+
+    // ───────── 순서대로 실행 ─────────
+
+    /// claude 를 지금 띄워도 되는지 (Claude Code 점검·업데이트 중이 아님)
+    pub fn gate_open(&self) -> bool {
+        matches!(self.bin.phase, BinPhase::Ready | BinPhase::Broken(_))
+    }
+
+    /// 대기 pane 을 실행 줄 맨 뒤에
+    pub fn enqueue_start(&mut self, pane_id: &str) {
+        self.waiting.insert(pane_id.to_string());
+        self.start_queue.push_back(pane_id.to_string());
+    }
+
+    /// 대기 pane 을 실행함
+    pub fn mark_started(&mut self, pane_id: &str) {
+        self.waiting.remove(pane_id);
+    }
+
+    /// 아직 실행 안 한 대기 pane 수
+    pub fn waiting_count(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub fn is_waiting(&self, pane_id: &str) -> bool {
+        self.waiting.contains(pane_id)
+    }
+
+    /// 앞 pane 이 떴으면(SessionStart·끝남·닫힘·시간 초과) 다음 대기 pane 실행을 창에 알림. 알렸으면 true
+    pub fn pump_starts(&mut self) -> bool {
+        if !self.gate_open() {
+            return false;
+        }
+        if let Some((id, at)) = &self.starting {
+            let closed = !self.open.iter().any(|e| &e.terminal_id == id) && !self.waiting.contains(id);
+            let done = self.pane_sid.contains_key(id) || self.exited.contains(id) || closed || at.elapsed() > START_GAP_MAX;
+            if !done {
+                return false;
+            }
+            self.starting = None;
+        }
+        while let Some(id) = self.start_queue.pop_front() {
+            if self.waiting.contains(&id) {
+                self.starting = Some((id.clone(), Instant::now()));
+                self.push_cmd(WsCmd::StartPane(id));
+                return true;
+            }
+        }
+        false
+    }
+
+    // ───────── 창·탭 배치 저장 ─────────
+
+    /// 지금 모든 창의 배치. 세션이 아닌 pane(cmd 셸)과 끝난 지 오래된 pane 은 뺌.
+    /// (Workspace 를 읽으므로 Workspace 를 고치는 중에는 부르면 안 됨)
+    pub fn layout_now(&self, cx: &App) -> ssm_core::OpenLayout {
+        let windows = self.windows.iter().filter_map(|(_, w)| w.upgrade()).map(|w| w.read(cx).snapshot(&self.open)).collect();
+        let gone = |id: &str| self.exited_at.get(id).is_some_and(|t| t.elapsed() > EXITED_GRACE);
+        ssm_core::OpenLayout { version: ssm_core::open_sessions::LAYOUT_VERSION, windows }.sanitize(|e| !gone(&e.terminal_id))
+    }
+
+    /// 배치가 바뀌었으면 저장 (open-layout.json + 탭 순서의 open-sessions.json)
+    pub fn save_layout_if_changed(&mut self, cx: &App) {
+        if !self.layout_ready || !crate::persist_enabled() {
+            return;
+        }
+        let l = self.layout_now(cx);
+        if self.last_layout.as_ref() != Some(&l) && self.paths.save_open_layout(&l).is_ok() {
+            self.last_layout = Some(l);
+        }
+    }
+
+    fn on_bin_done(&mut self, r: ssm_core::claude_bin::MaintainReport) {
+        self.bin.phase = match &r.broken {
+            Some(b) => BinPhase::Broken(b.clone()),
+            None => BinPhase::Ready,
+        };
+        if r.version.is_some() {
+            self.bin.version = r.version.clone();
+        }
+        self.bin.message = Some(bin_summary(&r)).filter(|m| !m.is_empty());
+        // 되살렸으면 그 경로로 (원래 찾은 파일이 없을 때만 다시 찾음)
+        if self.exe.path.as_ref().is_none_or(|p| !p.exists()) {
+            self.exe = pick_claude_exe(&self.paths.home);
+        }
+        match &r.broken {
+            Some(b) if !self.bin.alerted => {
+                self.bin.alerted = true;
+                self.push_cmd(WsCmd::Alert(format!(
+                    "Claude Code 를 실행할 수 없습니다.\n{b}\n\n자동 복구도 실패했습니다. PowerShell 에서 다시 설치해 주세요:\nirm https://claude.ai/install.ps1 | iex"
+                )));
+            }
+            Some(_) => {}
+            None => self.bin.alerted = false,
+        }
+        self.bin.last = Some(r);
     }
 
     pub fn remember_closed(&mut self, spec: LaunchSpec, title: String) {
@@ -635,15 +841,10 @@ impl Shared {
                     self.tracked.insert(pane.to_string(), sid.clone());
                     self.probes.remove(pane);
                     self.pane_sid.insert(pane.to_string(), sid.clone());
-                    let mut changed = false;
                     for e in self.open.iter_mut().filter(|e| e.terminal_id == pane) {
                         if e.session_id != sid {
                             e.session_id = sid.clone();
-                            changed = true;
                         }
-                    }
-                    if changed {
-                        self.save_open();
                     }
                 }
                 self.pane_status.remove(pane);

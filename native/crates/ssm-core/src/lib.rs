@@ -5,6 +5,7 @@
 //! 앱이 백그라운드 스레드에서 부른다.
 
 pub mod accounts;
+pub mod claude_bin;
 pub mod claude_config;
 pub mod config;
 pub mod labels;
@@ -32,7 +33,7 @@ pub use oauth::{
     fetch_oauth_usage_with_token, parse_oauth_usage_response, read_oauth_token_for_root,
     AccountOauthUsage, OauthQuota, OauthRound, OauthUsage, ScopedQuota, OAUTH_USAGE_URL,
 };
-pub use open_sessions::{split_session_args, OpenSessionEntry};
+pub use open_sessions::{split_session_args, OpenLayout, OpenSessionEntry, TabLayout, WindowLayout};
 pub use paths::{profile_file_name, set_dev_profile, Paths, APP_DIR_NAME, LEGACY_APP_DIR_NAME};
 pub use sessions::{
     decode_folder_to_path, encode_path_to_folder, extract_first_prompt_from_jsonl,
