@@ -30,6 +30,8 @@ struct Node {
     /// 묶음에 든 프로젝트 (폴더, 경로). 세션이 남아 있는 폴더만
     members: Vec<(String, String)>,
     sessions: Vec<SessionInfo>,
+    /// 고정한 프로젝트 (세션이 없어도 남음). 묶음 노드는 false
+    pinned: bool,
 }
 
 fn matches(s: &Shared, x: &SessionInfo, q: &str) -> bool {
@@ -52,14 +54,16 @@ fn in_tag(ws: &Workspace, x: &SessionInfo) -> bool {
     }
 }
 
-fn build_nodes(s: &Shared, list: Vec<SessionInfo>) -> Vec<Node> {
-    // 라벨별 프로젝트: 세션이 남아 있는 폴더만 셈 (지운 폴더의 라벨이 남아 '6개 프로젝트' 처럼 부풀지 않게)
+/// `pins`: 세션이 없어도 보일 고정 프로젝트 (검색·태그 필터 중이면 비움)
+fn build_nodes(s: &Shared, list: Vec<SessionInfo>, pins: &[ssm_core::PinnedProject]) -> Vec<Node> {
+    // 라벨별 프로젝트: 세션이 남아 있거나 고정한 폴더만 셈 (지운 폴더의 라벨이 남아 '6개 프로젝트' 처럼 부풀지 않게)
     let mut label_members: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for x in &s.data.sessions {
-        if let Some(l) = s.project_label(&x.project_folder).filter(|l| !l.is_empty()) {
+    let all = s.data.sessions.iter().map(|x| (&x.project_folder, &x.project_path)).chain(s.data.pinned.iter().map(|p| (&p.folder, &p.path)));
+    for (folder, path) in all {
+        if let Some(l) = s.project_label(folder).filter(|l| !l.is_empty()) {
             let m = label_members.entry(l.clone()).or_default();
-            if !m.iter().any(|(f, _)| *f == x.project_folder) {
-                m.push((x.project_folder.clone(), x.project_path.clone()));
+            if !m.iter().any(|(f, _)| f == folder) {
+                m.push((folder.clone(), path.clone()));
             }
         }
     }
@@ -67,28 +71,66 @@ fn build_nodes(s: &Shared, list: Vec<SessionInfo>) -> Vec<Node> {
         m.sort_by(|a, b| util::ko_cmp(&util::last_segment(&a.1), &util::last_segment(&b.1)));
     }
     let mut map: BTreeMap<String, Node> = BTreeMap::new();
-    for x in list {
-        let label = s.project_label(&x.project_folder).cloned();
-        let key = label.clone().unwrap_or_else(|| format!("__unlabeled__:{}", x.project_folder));
-        let node = map.entry(key.clone()).or_insert_with(|| {
+    let node_for = |map: &mut BTreeMap<String, Node>, folder: &str, path: &str| -> String {
+        let label = s.project_label(folder).cloned();
+        let key = label.clone().unwrap_or_else(|| format!("__unlabeled__:{folder}"));
+        map.entry(key.clone()).or_insert_with(|| {
             let members = label.as_ref().and_then(|l| label_members.get(l)).cloned().unwrap_or_default();
             let count = members.len();
             let is_group = count >= 2;
             let (name, sub) = match &label {
                 Some(l) if is_group => (l.clone(), Some(format!("{count}개 프로젝트"))),
-                Some(l) => (l.clone(), Some(util::last_segment(&x.project_path))),
-                None => (util::last_segment(&x.project_path), None),
+                Some(l) => (l.clone(), Some(util::last_segment(path))),
+                None => (util::last_segment(path), None),
             };
-            Node { key, name, sub, is_group, label: label.clone(), folder: x.project_folder.clone(), path: x.project_path.clone(), members, sessions: vec![] }
+            let pinned = !is_group && s.data.pinned.iter().any(|p| p.folder == folder);
+            Node { key: key.clone(), name, sub, is_group, label, folder: folder.to_string(), path: path.to_string(), members, sessions: vec![], pinned }
         });
-        node.sessions.push(x);
+        key
+    };
+    for x in list {
+        let key = node_for(&mut map, &x.project_folder, &x.project_path);
+        if let Some(n) = map.get_mut(&key) {
+            n.sessions.push(x);
+        }
+    }
+    for p in pins {
+        node_for(&mut map, &p.folder, &p.path);
     }
     let mut nodes: Vec<Node> = map.into_values().collect();
     for n in &mut nodes {
         ssm_core::sort_sessions_by_modified(&mut n.sessions);
     }
     nodes.sort_by(|a, b| b.label.is_some().cmp(&a.label.is_some()).then_with(|| util::ko_cmp(&a.name, &b.name)));
+    // 끌어서 정한 순서가 먼저, 나머지는 기본 순서 그대로 뒤에
+    let order = &s.prefs.project_order;
+    nodes.sort_by_key(|n| order.iter().position(|k| *k == n.key).unwrap_or(usize::MAX));
     nodes
+}
+
+/// 끌고 있는 프로젝트 헤더
+#[derive(Clone)]
+struct DraggedProject {
+    key: String,
+    index: usize,
+    name: String,
+    pal: Pal,
+}
+
+impl Render for DraggedProject {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let pal = self.pal;
+        div().px_3().py_1p5().rounded_md().bg(pal.raised).border_1().border_color(pal.accent).text_sm().font_semibold().text_color(pal.fg).shadow_lg().child(self.name.clone())
+    }
+}
+
+/// `from` 을 `to` 자리로 옮긴 순서를 저장한다. 지금 안 보이는(필터로 숨은) 프로젝트의 순서는 뒤에 그대로 둔다.
+fn move_project(s: &mut Shared, visible: &[String], from: &str, to: usize) {
+    let mut keys: Vec<String> = visible.iter().filter(|k| *k != from).cloned().collect();
+    keys.insert(to.min(keys.len()), from.to_string());
+    let rest: Vec<String> = s.prefs.project_order.iter().filter(|k| !keys.contains(k)).cloned().collect();
+    keys.extend(rest);
+    s.prefs.project_order = keys;
 }
 
 pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut Context<Workspace>) -> impl IntoElement {
@@ -111,24 +153,34 @@ pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut 
     let total = s.data.sessions.iter().filter(|x| show_oneshot || !x.is_oneshot).count() + pending.len();
     let shown = filtered.len();
     let searching = !q.is_empty();
-    let nodes = build_nodes(s, filtered);
+    // 고정 프로젝트: 검색·태그 필터 중엔 빈 프로젝트를 숨기고, 프로젝트 라벨 필터는 따름
+    let pins: Vec<ssm_core::PinnedProject> = if searching || ws.tag_filter.is_some() {
+        vec![]
+    } else {
+        s.data.pinned.iter().filter(|p| ws.project_filter.as_ref().is_none_or(|l| s.project_label(&p.folder) == Some(l))).cloned().collect()
+    };
+    let nodes = build_nodes(s, filtered, &pins);
     let load_error = s.data.load_error.clone();
 
     // 트리
     let mut tree = v_flex().gap_px();
     if let Some(e) = load_error {
         tree = tree.child(div().px_2().py_4().text_sm().text_color(pal.danger).child(format!("세션 로드 실패: {e}")));
-    } else if total == 0 {
+    } else if total == 0 && nodes.is_empty() {
         tree = tree.child(note("세션이 없습니다", pal));
     } else if nodes.is_empty() {
         tree = tree.child(note("검색 결과 없음", pal));
     }
-    for node in nodes {
+    let keys: Rc<Vec<String>> = Rc::new(nodes.iter().map(|n| n.key.clone()).collect());
+    for (i, node) in nodes.into_iter().enumerate() {
         let collapsed = shared.read(cx).prefs.collapsed.contains(&node.key) && !searching;
-        tree = tree.child(node_header(&node, collapsed, pal, cx));
+        tree = tree.child(node_header(&node, i, keys.clone(), &shared, collapsed, pal, cx));
         if !collapsed {
             for x in &node.sessions {
                 tree = tree.child(session_row(ws, x, node.is_group, cx));
+            }
+            if node.sessions.is_empty() && !node.is_group {
+                tree = tree.child(empty_pin_row(&node, pal, cx));
             }
             tree = tree.child(div().h(px(6.0)));
         }
@@ -217,6 +269,61 @@ pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut 
                     })
                 }))),
         )
+}
+
+/// 메서드 사슬 중간에 함수를 끼우기
+trait Pipe: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}
+
+/// 순서 메뉴: 위로·아래로 이동 (끌기 대신 쓸 수 있게) + 기본 순서로
+fn order_items(menu: PopupMenu, ws: &WeakEntity<Workspace>, keys: &Rc<Vec<String>>, index: usize, has_order: bool) -> PopupMenu {
+    let step = |label: &str, icon: IconName, to: Option<usize>| {
+        let (ws, keys) = (ws.clone(), keys.clone());
+        let from = keys.get(index).cloned().unwrap_or_default();
+        PopupMenuItem::new(label.to_string()).icon(icon).disabled(to.is_none()).on_click(move |_, _, cx| {
+            let Some(to) = to else { return };
+            with_shared(&ws, cx, |s, cx| {
+                move_project(s, &keys, &from, to);
+                cx.notify();
+            });
+        })
+    };
+    let up = index.checked_sub(1);
+    let down = Some(index + 1).filter(|i| *i < keys.len());
+    let ws = ws.clone();
+    menu.item(step("위로 이동", IconName::ArrowUp, up))
+        .item(step("아래로 이동", IconName::ArrowDown, down))
+        .when(has_order, |m| {
+            m.item(PopupMenuItem::new("기본 순서로").icon(IconName::RotateCcw).on_click(move |_, _, cx| {
+                with_shared(&ws, cx, |s, cx| {
+                    s.prefs.project_order.clear();
+                    cx.notify();
+                });
+            }))
+        })
+}
+
+/// 세션이 없는 고정 프로젝트 아래: 누르면 새 세션
+fn empty_pin_row(node: &Node, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
+    let (path, folder) = (node.path.clone(), node.folder.clone());
+    h_flex()
+        .id(SharedString::from(format!("pin-new-{}", node.key)))
+        .h(px(28.0))
+        .pl(px(26.0))
+        .pr_2()
+        .gap_1p5()
+        .rounded_md()
+        .cursor_pointer()
+        .text_sm()
+        .text_color(pal.dim)
+        .hover(|s| s.bg(pal.raised).text_color(pal.fg))
+        .child(Icon::new(IconName::Plus).xsmall())
+        .child("새 세션")
+        .on_click(cx.listener(move |this, _, window, cx| this.start_new(&path, &folder, None, None, false, window, cx)))
 }
 
 fn note(text: &str, pal: Pal) -> impl IntoElement {
@@ -320,11 +427,15 @@ fn chips(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     col.child(div().text_xs().text_color(pal.dim).child("세션 태그")).child(row)
 }
 
-fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
+fn node_header(node: &Node, index: usize, keys: Rc<Vec<String>>, shared: &Entity<Shared>, collapsed: bool, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
     let key = node.key.clone();
+    let drag = DraggedProject { key: node.key.clone(), index, name: node.name.clone(), pal };
+    let has_order = !shared.read(cx).prefs.project_order.is_empty();
+    let menu_keys = keys.clone();
     let ws = cx.entity().downgrade();
     let (path, folder, label, is_group) = (node.path.clone(), node.folder.clone(), node.label.clone(), node.is_group);
     let members = node.members.clone();
+    let pinned = node.pinned;
     h_flex()
         .id(SharedString::from(format!("grp-{}", node.key)))
         .h(px(30.0))
@@ -337,6 +448,7 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
         .child(div().min_w_0().truncate().text_sm().font_semibold().text_color(if is_group { pal.accent } else { pal.fg }).child(node.name.clone()))
         .when_some(node.sub.clone(), |e, s| e.child(div().min_w_0().truncate().text_xs().text_color(pal.dim).child(s)))
         .child(div().flex_1())
+        .when(node.pinned, |e| e.child(Icon::new(IconName::Pin).xsmall().text_color(pal.accent.opacity(0.75))))
         .child(div().text_xs().text_color(pal.dim).child(node.sessions.len().to_string()))
         .tooltip({
             let p = node.path.clone();
@@ -348,6 +460,27 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
                 if !s.prefs.collapsed.remove(&k) {
                     s.prefs.collapsed.insert(k);
                 }
+                cx.notify();
+            });
+        }))
+        // 끌어서 순서 바꾸기: 위로 끌면 이 프로젝트 앞, 아래로 끌면 뒤에 놓임
+        .on_drag(drag, |d: &DraggedProject, _, _, cx| cx.new(|_| d.clone()))
+        .drag_over::<DraggedProject>(move |st, d, _, _| {
+            if d.index > index {
+                st.rounded_none().border_t_2().border_color(pal.accent)
+            } else if d.index < index {
+                st.rounded_none().border_b_2().border_color(pal.accent)
+            } else {
+                st
+            }
+        })
+        .on_drop(cx.listener(move |this, d: &DraggedProject, _, cx| {
+            if d.index == index {
+                return;
+            }
+            let (from, keys) = (d.key.clone(), keys.clone());
+            this.shared.update(cx, |s, cx| {
+                move_project(s, &keys, &from, index);
                 cx.notify();
             });
         }))
@@ -399,6 +532,8 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
                     .submenu("묶음에서 빼기", window, cx, remove)
                     .item(PopupMenuItem::new("묶음 풀기").icon(IconName::Ungroup).on_click(move |_, window, cx| ungroup(&w3, &l3, window, cx)))
                     .separator()
+                    .pipe(|m| order_items(m, &ws, &menu_keys, index, has_order))
+                    .separator()
                     .item(PopupMenuItem::new("그룹 세션 전체 삭제").icon(IconName::Trash).on_click(move |_, window, cx| delete_group(&w2, &l2, window, cx)));
             }
             let new = |label: &str, model: Option<&'static str>, new_window: bool| {
@@ -412,6 +547,7 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
             let (wd, pd, fd) = (ws.clone(), path.clone(), folder.clone());
             let po = path.clone();
             let (wc, pc) = (ws.clone(), path.clone());
+            let (wp, pp, fp) = (ws.clone(), path.clone(), folder.clone());
             menu.item(new("새 세션 시작", None, false).icon(IconName::Plus))
                 .item(new("새 창에서 새 세션", None, true))
                 .separator()
@@ -431,6 +567,17 @@ fn node_header(node: &Node, collapsed: bool, pal: Pal, cx: &mut Context<Workspac
                 }))
                 .separator()
                 .item(PopupMenuItem::new("프로젝트 라벨 편집").icon(IconName::Tag).on_click(move |_, window, cx| edit_project_label(&wl, &fl, &pl, window, cx)))
+                .item(PopupMenuItem::new(if pinned { "고정 해제" } else { "프로젝트 고정" }).icon(if pinned { IconName::PinOff } else { IconName::Pin }).on_click(move |_, _, cx| {
+                    with_shared(&wp, cx, |s, cx| {
+                        if let Ok(l) = s.paths.set_project_pinned(&fp, &pp, !pinned) {
+                            s.data.pinned = l;
+                        }
+                        cx.notify();
+                    });
+                }))
+                .separator()
+                .pipe(|m| order_items(m, &ws, &menu_keys, index, has_order))
+                .separator()
                 .item(PopupMenuItem::new("폴더 열기").icon(IconName::FolderOpen).on_click(move |_, _, _| {
                     let _ = ssm_core::open_path_in_os(std::path::Path::new(&po));
                 }))

@@ -96,6 +96,10 @@ impl Paths {
     pub fn favorites_file(&self) -> PathBuf {
         self.claude_dir().join("favorite-sessions.json")
     }
+    /// `~/.claude/pinned-projects.json`
+    pub fn pinned_projects_file(&self) -> PathBuf {
+        self.claude_dir().join("pinned-projects.json")
+    }
     /// `~/.claude/accounts.json`
     pub fn accounts_file(&self) -> PathBuf {
         self.claude_dir().join("accounts.json")

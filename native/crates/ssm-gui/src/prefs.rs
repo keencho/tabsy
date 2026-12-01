@@ -19,6 +19,8 @@ pub struct Prefs {
     pub sidebar_pos: SidebarPos,
     pub sidebar_hidden: bool,
     pub collapsed: BTreeSet<String>,
+    /// 사이드바 프로젝트 순서 (노드 키). 없는 프로젝트는 뒤에 기본 순서로
+    pub project_order: Vec<String>,
     pub statusbar_visible: bool,
     /// 화면 글꼴 이름
     pub ui_font: String,
@@ -60,6 +62,7 @@ impl Default for Prefs {
             sidebar_pos: SidebarPos::Left,
             sidebar_hidden: false,
             collapsed: BTreeSet::new(),
+            project_order: Vec::new(),
             statusbar_visible: true,
             ui_font: "Pretendard".into(),
             term_font: "Cascadia Code".into(),

@@ -59,6 +59,13 @@ impl Serialize for Labels {
     }
 }
 
+/// 고정 프로젝트 하나. 폴더 이름은 경로로 되돌릴 수 없어 경로를 같이 둔다.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PinnedProject {
+    pub folder: String,
+    pub path: String,
+}
+
 /// 메타데이터 파일 경로들 (설정 > 데이터 화면 표시용).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MetadataPaths {
@@ -197,6 +204,32 @@ impl Paths {
         Ok((!now, list))
     }
 
+    // --- 고정 프로젝트 ---
+
+    /// `pinned-projects.json` `[{folder, path}]`. 세션이 없어도 사이드바에 남길 프로젝트.
+    pub fn load_pinned_projects(&self) -> Vec<PinnedProject> {
+        read_json(&self.pinned_projects_file()).unwrap_or_default()
+    }
+
+    /// 프로젝트 고정을 켜거나 끄고 새 목록을 돌려준다.
+    pub fn set_project_pinned(
+        &self,
+        project_folder: &str,
+        project_path: &str,
+        pinned: bool,
+    ) -> Result<Vec<PinnedProject>, String> {
+        let mut list = self.load_pinned_projects();
+        list.retain(|p| p.folder != project_folder);
+        if pinned {
+            list.push(PinnedProject {
+                folder: project_folder.to_string(),
+                path: project_path.to_string(),
+            });
+        }
+        write_json_pretty(&self.pinned_projects_file(), &list)?;
+        Ok(list)
+    }
+
     // --- 메타데이터 ---
 
     /// 메타데이터 파일 경로들.
@@ -274,6 +307,11 @@ mod tests {
         p.set_session_title("s1", "제목").unwrap();
         assert_eq!(p.load_session_titles()["s1"], "제목");
 
+        assert!(p.load_pinned_projects().is_empty());
+        p.set_project_pinned("C--x", "C:/x", true).unwrap();
+        p.set_project_pinned("C--x", "C:/x", true).unwrap();
+        assert_eq!(p.load_pinned_projects().len(), 1);
+        assert!(p.set_project_pinned("C--x", "C:/x", false).unwrap().is_empty());
         assert!(p.get_favorite_sessions().unwrap().is_empty());
         assert_eq!(p.set_session_favorite("s1", true).unwrap(), vec!["s1"]);
         assert_eq!(p.set_session_favorite("s1", true).unwrap(), vec!["s1"]);
