@@ -315,31 +315,39 @@ pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut 
     let is_collapsed = |key: &str, cx: &App| shared.read(cx).prefs.collapsed.contains(key) && !searching;
     for (i, node) in nodes.into_iter().enumerate() {
         let collapsed = is_collapsed(&node.key, cx);
+        // 최상위 폴더는 구역이라 위를 더 띄움
+        if node.is_root && i > 0 {
+            tree = tree.child(div().h(px(4.0)));
+        }
         tree = tree.child(node_header(&node, None, i, keys.clone(), &shared, collapsed, pal, cx));
         if collapsed {
             continue;
         }
-        // 최상위: 하위 프로젝트들 먼저, 그 폴더에서 바로 연 세션은 아래에 (하위 프로젝트와 같은 들여쓰기)
+        // 최상위: 하위 프로젝트들 먼저, 그 폴더에서 바로 연 세션은 아래에. 왼쪽 안내선 안에 묶음
+        let mut body = v_flex().gap_px();
         let child_keys: Rc<Vec<String>> = Rc::new(node.children.iter().map(|c| c.key.clone()).collect());
         for (j, c) in node.children.iter().enumerate() {
             let cc = is_collapsed(&c.key, cx);
-            tree = tree.child(node_header(c, Some(node.key.clone()), j, child_keys.clone(), &shared, cc, pal, cx));
+            body = body.child(node_header(c, Some(node.key.clone()), j, child_keys.clone(), &shared, cc, pal, cx));
             if !cc {
+                let mut inner = v_flex().gap_px();
                 for x in &c.sessions {
-                    tree = tree.child(session_row(ws, x, false, CHILD_INDENT, cx));
+                    inner = inner.child(session_row(ws, x, c.is_group, SESSION_PAD, cx));
                 }
-                if c.sessions.is_empty() {
-                    tree = tree.child(empty_pin_row(c, CHILD_INDENT, pal, cx));
+                if c.sessions.is_empty() && !c.is_group {
+                    inner = inner.child(empty_pin_row(c, SESSION_PAD, pal, cx));
                 }
+                body = body.child(guide(inner, CHILD_GUIDE));
             }
         }
         for x in &node.sessions {
-            tree = tree.child(session_row(ws, x, node.is_group, ROW_INDENT, cx));
+            body = body.child(session_row(ws, x, node.is_group, SESSION_PAD, cx));
         }
         if node.sessions.is_empty() && !node.is_group && node.children.is_empty() {
-            tree = tree.child(empty_pin_row(&node, ROW_INDENT, pal, cx));
+            body = body.child(empty_pin_row(&node, SESSION_PAD, pal, cx));
         }
-        tree = tree.child(div().h(px(6.0)));
+        tree = tree.child(guide(body, TOP_GUIDE));
+        tree = tree.child(div().h(px(4.0)));
     }
 
     let search = ws.search.clone();
@@ -436,8 +444,17 @@ trait Pipe: Sized {
 impl<T> Pipe for T {}
 
 /// 세션 줄 들여쓰기: 맨 위 단 프로젝트 안 / 최상위 폴더의 하위 프로젝트 안
-const ROW_INDENT: f32 = 26.0;
-const CHILD_INDENT: f32 = 44.0;
+/// 맨 위 단 안쪽 들여쓰기: 머리줄 이름 시작(여백 8 + 화살표 12 + 간격 6)에 맞춤
+const TOP_GUIDE: f32 = 18.0;
+/// 하위 프로젝트 안 들여쓰기 (바깥 단 안쪽 기준)
+const CHILD_GUIDE: f32 = 18.0;
+/// 세션 줄 왼쪽 여백
+const SESSION_PAD: f32 = 8.0;
+
+/// 한 단 들여 넣음. 구분선 없이 들여쓰기와 글자 굵기·밝기로만 계층을 보임
+fn guide(rows: impl IntoElement, at: f32) -> impl IntoElement {
+    div().ml(px(at)).child(rows)
+}
 
 /// 순서 메뉴: 위로·아래로 이동 (끌기 대신 쓸 수 있게) + 기본 순서로
 fn order_items(menu: PopupMenu, ws: &WeakEntity<Workspace>, parent: &Option<String>, keys: &Rc<Vec<String>>, index: usize, has_order: bool) -> PopupMenu {
@@ -473,15 +490,16 @@ fn empty_pin_row(node: &Node, indent: f32, pal: Pal, cx: &mut Context<Workspace>
     let (path, folder) = (node.path.clone(), node.folder.clone());
     h_flex()
         .id(SharedString::from(format!("pin-new-{}", node.key)))
-        .h(px(28.0))
+        .h(px(24.0))
         .pl(px(indent))
         .pr_2()
         .gap_1p5()
         .rounded_md()
         .cursor_pointer()
-        .text_sm()
-        .text_color(pal.dim)
-        .hover(|s| s.bg(pal.raised).text_color(pal.fg))
+        .text_xs()
+        // 빈 프로젝트 자리 표시: 평소엔 아주 흐리게, 올리면 강조색
+        .text_color(pal.dim.opacity(0.5))
+        .hover(|s| s.bg(pal.raised).text_color(pal.accent))
         .child(Icon::new(IconName::Plus).xsmall())
         .child("새 세션")
         .on_click(cx.listener(move |this, _, window, cx| this.start_new(&path, &folder, None, None, false, window, cx)))
@@ -610,7 +628,6 @@ fn chips(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
 #[allow(clippy::too_many_arguments)]
 fn node_header(node: &Node, parent: Option<String>, index: usize, keys: Rc<Vec<String>>, shared: &Entity<Shared>, collapsed: bool, pal: Pal, cx: &mut Context<Workspace>) -> impl IntoElement {
     let key = node.key.clone();
-    let is_child = parent.is_some();
     let drag = DraggedProject { key: node.key.clone(), parent: parent.clone(), index, name: node.name.clone(), pal };
     let has_order = {
         let p = &shared.read(cx).prefs;
@@ -628,20 +645,28 @@ fn node_header(node: &Node, parent: Option<String>, index: usize, keys: Rc<Vec<S
     let (p_over, p_drop) = (parent.clone(), parent.clone());
     h_flex()
         .id(SharedString::from(format!("grp-{}", node.key)))
-        .h(px(30.0))
+        // 최상위 폴더 = 구역 머리 (작고 흐린 대문자), 프로젝트 = 굵게, 세션 = 보통
+        .h(px(28.0))
         .px_2()
-        .when(is_child, |e| e.pl(px(22.0)))
         .gap_1p5()
         .rounded_md()
         .cursor_pointer()
         .hover(|s| s.bg(pal.raised))
-        .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall().text_color(pal.dim))
-        .when(is_root, |e| e.child(Icon::new(IconName::Folder).xsmall().text_color(pal.accent)))
-        .child(div().min_w_0().truncate().text_sm().when(!is_child, |e| e.font_semibold()).text_color(if is_group { pal.accent } else { pal.fg }).child(node.name.clone()))
-        .when_some(node.sub.clone(), |e, s| e.child(div().min_w_0().truncate().text_xs().text_color(pal.dim).child(s)))
+        .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall().text_color(pal.dim.opacity(0.6)))
+        .map(|e| {
+            let name = div().min_w_0().truncate();
+            if is_root {
+                // 구역 이름: 작고 흐리게. 아이콘·대문자 없이
+                e.child(name.text_xs().font_semibold().text_color(pal.dim).child(node.name.clone()))
+            } else {
+                let name = name.text_sm().font_semibold().text_color(if is_group { pal.accent } else { pal.fg.opacity(0.92) }).child(node.name.clone());
+                // 폴더 이름은 툴팁으로. 묶음만 'N개 프로젝트' 를 흐리게
+                e.child(name).when(is_group, |e| e.when_some(node.sub.clone(), |e, s| e.child(div().flex_none().text_xs().text_color(pal.dim).child(s))))
+            }
+        })
         .child(div().flex_1())
-        .when(node.pinned, |e| e.child(Icon::new(IconName::Pin).xsmall().text_color(pal.accent.opacity(0.75))))
-        .child(div().text_xs().text_color(pal.dim).child(node.total().to_string()))
+        // 접혔을 때만 세션 수를 흐린 숫자로 (고정 여부는 메뉴에서 보임)
+        .when(collapsed && node.total() > 0, |e| e.child(div().text_xs().text_color(pal.dim.opacity(0.8)).child(node.total().to_string())))
         .tooltip({
             let p = node.path.clone();
             move |window, cx| gpui_kit::component::tooltip::Tooltip::new(p.clone()).build(window, cx)
@@ -895,6 +920,12 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx
     let title = util::session_title(x);
     let is_open = s.open_session_ids().contains(&x.session_id);
     let is_active = s.active_session.as_deref() == Some(x.session_id.as_str());
+    // 손이 필요한 상태만 점으로: 권한 대기 = 노랑, 작업 중 = 강조색. 완료·대기는 점 없음
+    let state_color = s.session_state(&x.session_id).filter(|_| s.prefs.notify_dots).and_then(|st| match st {
+        crate::shared::HookState::Permission => Some(pal.warn),
+        crate::shared::HookState::Working | crate::shared::HookState::Background => Some(pal.accent),
+        _ => None,
+    });
     let name_kind = if !x.custom_title.is_empty() {
         "\n직접 붙인 이름"
     } else if !x.ai_title.is_empty() {
@@ -936,7 +967,7 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx
         .id(SharedString::from(format!("s-{sid}")))
         .pl(px(indent))
         .pr_2()
-        .py_1()
+        .py(px(5.0))
         .gap_0p5()
         .rounded_md()
         .cursor_pointer()
@@ -946,10 +977,12 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx
         .child(
             h_flex()
                 .gap_1()
-                .when(is_open, |e| e.child(Icon::new(IconName::SquareTerminal).xsmall().text_color(pal.accent)))
+                .when_some(state_color, |e, c| e.child(div().flex_none().size(px(6.0)).mr_0p5().rounded_full().bg(c)))
+                // 떠 있는 세션: 터미널 아이콘 (상태 점이 있으면 점이 대신)
+                .when(is_open && state_color.is_none(), |e| e.child(Icon::new(IconName::SquareTerminal).xsmall().text_color(pal.accent)))
                 .when(fav, |e| e.child(Icon::new(IconName::Star).xsmall().text_color(pal.star)))
-                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(pal.fg).child(title))
-                .child(div().flex_none().text_xs().text_color(pal.dim.opacity(0.8)).child(when)),
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(pal.fg.opacity(0.78)).child(title))
+                .child(div().flex_none().text_xs().text_color(pal.dim.opacity(0.7)).child(when)),
         )
         .when(has_meta, |e| e.child(meta))
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -1034,7 +1067,7 @@ fn pending_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx
         .id(SharedString::from(format!("p-{sid}")))
         .pl(px(indent))
         .pr_2()
-        .py_1()
+        .py(px(5.0))
         .gap_0p5()
         .rounded_md()
         .cursor_pointer()
@@ -1045,7 +1078,7 @@ fn pending_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx
                 .gap_1()
                 .child(Icon::new(IconName::SquareTerminal).xsmall().text_color(pal.accent))
                 .child(div().flex_1().min_w_0().truncate().text_sm().text_color(pal.dim).child("새 세션 (대화 전)"))
-                .child(div().flex_none().text_xs().text_color(pal.dim.opacity(0.8)).child(when)),
+                .child(div().flex_none().text_xs().text_color(pal.dim.opacity(0.7)).child(when)),
         )
         .when(path_hint, |e| e.child(meta))
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {

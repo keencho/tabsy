@@ -466,6 +466,20 @@ impl Shared {
     }
 
     /// 열린 세션 id (끝난 pane 제외, 중복 제거)
+    /// 세션의 hook 상태 (그 세션을 띄운 창 중 가장 급한 것: 권한 > 작업 > 완료)
+    pub fn session_state(&self, sid: &str) -> Option<HookState> {
+        let rank = |h: HookState| match h {
+            HookState::Permission => 3,
+            HookState::Working | HookState::Background => 2,
+            HookState::Done | HookState::Waiting => 1,
+        };
+        self.pane_sid
+            .iter()
+            .filter(|(_, s)| s.as_str() == sid)
+            .filter_map(|(pane, _)| self.pane_status.get(pane).map(|p| p.state))
+            .max_by_key(|h| rank(*h))
+    }
+
     pub fn open_session_ids(&self) -> HashSet<String> {
         self.open.iter().filter(|e| !self.exited.contains(&e.terminal_id)).map(|e| e.session_id.clone()).collect()
     }
