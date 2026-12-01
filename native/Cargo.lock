@@ -6887,7 +6887,7 @@ dependencies = [
 
 [[package]]
 name = "ssm-core"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6902,7 +6902,7 @@ dependencies = [
 
 [[package]]
 name = "ssm-gui"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "chrono",
  "futures",
@@ -6921,7 +6921,7 @@ dependencies = [
 
 [[package]]
 name = "ssm-term"
-version = "2.4.0"
+version = "2.4.1"
 dependencies = [
  "alacritty_terminal",
  "linkify",
