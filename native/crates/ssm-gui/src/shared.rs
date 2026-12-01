@@ -816,7 +816,14 @@ impl Shared {
     }
 }
 
-/// Stop hook 입력 → 상태. 백그라운드 작업이 돌고 있으면 완료가 아니라 대기 (끝나면 claude 가 다시 깨어나 일함)
+/// 끝나면 claude 가 결과를 받아 답을 이어 쓰는 백그라운드 작업. 이게 돌면 완료로 넘기지 않는다
+fn wakes_claude(kind: &str) -> bool {
+    matches!(kind, "subagent" | "workflow")
+}
+
+/// Stop hook 입력 → 상태.
+/// 서브에이전트·워크플로가 돌면 완료가 아니라 백그라운드 (끝나면 claude 가 다시 깨어나 일함).
+/// 셸 등은 서버·감시처럼 안 끝나는 게 흔해서 완료로 넘기고, 툴팁에 실행 중이라고만 남긴다.
 fn stop_state(data: &serde_json::Value) -> (HookState, String) {
     let running: Vec<&str> = data
         .get("background_tasks")
@@ -827,12 +834,22 @@ fn stop_state(data: &serde_json::Value) -> (HookState, String) {
         return (HookState::Done, String::new());
     }
     let count = |f: &dyn Fn(&str) -> bool| running.iter().filter(|t| f(t)).count();
-    let parts: Vec<String> = [("서브에이전트", count(&|t| t == "subagent")), ("셸", count(&|t| t == "shell")), ("작업", count(&|t| t != "subagent" && t != "shell"))]
-        .into_iter()
-        .filter(|(_, n)| *n > 0)
-        .map(|(name, n)| format!("{name} {n}개"))
-        .collect();
-    (HookState::Background, parts.join(", "))
+    let parts: Vec<String> = [
+        ("서브에이전트", count(&|t| t == "subagent")),
+        ("워크플로", count(&|t| t == "workflow")),
+        ("셸", count(&|t| t == "shell")),
+        ("작업", count(&|t| !matches!(t, "subagent" | "workflow" | "shell"))),
+    ]
+    .into_iter()
+    .filter(|(_, n)| *n > 0)
+    .map(|(name, n)| format!("{name} {n}개"))
+    .collect();
+    let detail = format!("{} 실행 중", parts.join(", "));
+    if running.iter().any(|t| wakes_claude(t)) {
+        (HookState::Background, detail)
+    } else {
+        (HookState::Done, detail)
+    }
 }
 
 #[cfg(test)]
@@ -850,11 +867,15 @@ mod tests {
             { "id": "b1", "type": "shell", "status": "running", "description": "Sleep 20", "command": "sleep 20" },
             { "id": "c1", "type": "shell", "status": "completed", "description": "old" }
         ]});
-        assert_eq!(stop_state(&running), (HookState::Background, "서브에이전트 1개, 셸 1개".to_string()));
+        assert_eq!(stop_state(&running), (HookState::Background, "서브에이전트 1개, 셸 1개 실행 중".to_string()));
+        // 셸만 돌면 완료 (개발 서버·감시처럼 안 끝나는 셸 때문에 초록이 안 뜨지 않게)
         let shell = serde_json::json!({ "background_tasks": [{ "id": "b1", "type": "shell", "status": "running" }] });
-        assert_eq!(stop_state(&shell), (HookState::Background, "셸 1개".to_string()));
-        let other = serde_json::json!({ "background_tasks": [{ "id": "w", "type": "workflow", "status": "running" }] });
-        assert_eq!(stop_state(&other), (HookState::Background, "작업 1개".to_string()));
+        assert_eq!(stop_state(&shell), (HookState::Done, "셸 1개 실행 중".to_string()));
+        let wf = serde_json::json!({ "background_tasks": [{ "id": "w", "type": "workflow", "status": "running" }] });
+        assert_eq!(stop_state(&wf), (HookState::Background, "워크플로 1개 실행 중".to_string()));
+        // 처음 보는 종류는 막지 않음
+        let other = serde_json::json!({ "background_tasks": [{ "id": "m", "type": "monitor", "status": "running" }] });
+        assert_eq!(stop_state(&other), (HookState::Done, "작업 1개 실행 중".to_string()));
     }
 
     #[test]
