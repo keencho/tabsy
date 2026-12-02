@@ -315,10 +315,6 @@ pub fn render(ws: &mut Workspace, width: Pixels, _window: &mut Window, cx: &mut 
     let is_collapsed = |key: &str, cx: &App| shared.read(cx).prefs.collapsed.contains(key) && !searching;
     for (i, node) in nodes.into_iter().enumerate() {
         let collapsed = is_collapsed(&node.key, cx);
-        // 최상위 폴더는 구역이라 위를 더 띄움
-        if node.is_root && i > 0 {
-            tree = tree.child(div().h(px(4.0)));
-        }
         tree = tree.child(node_header(&node, None, i, keys.clone(), &shared, collapsed, pal, cx));
         if collapsed {
             continue;
@@ -639,34 +635,42 @@ fn node_header(node: &Node, parent: Option<String>, index: usize, keys: Rc<Vec<S
     let menu_keys = keys.clone();
     let ws = cx.entity().downgrade();
     let (path, folder, label, is_group, is_root) = (node.path.clone(), node.folder.clone(), node.label.clone(), node.is_group, node.is_root);
+    let is_child = parent.is_some();
     let members = node.members.clone();
     let pinned = node.pinned;
     let shown_children: Vec<String> = node.children.iter().map(|c| ssm_core::norm_path(&c.path)).collect();
     let (p_over, p_drop) = (parent.clone(), parent.clone());
     h_flex()
         .id(SharedString::from(format!("grp-{}", node.key)))
-        // 최상위 폴더 = 구역 머리 (작고 흐린 대문자), 프로젝트 = 굵게, 세션 = 보통
+        // 맨 위 단은 종류와 상관없이 같은 크기·밝기. 최상위 폴더는 오른쪽 끝 폴더 아이콘으로만 구분
+        // 하위 프로젝트는 들여쓰기 + 한 단계 낮은 밝기, 세션은 보통 굵기
         .h(px(28.0))
         .px_2()
         .gap_1p5()
         .rounded_md()
         .cursor_pointer()
         .hover(|s| s.bg(pal.raised))
-        .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall().text_color(pal.dim.opacity(0.6)))
+        .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).xsmall().text_color(pal.dim))
         .map(|e| {
-            let name = div().min_w_0().truncate();
-            if is_root {
-                // 구역 이름: 작고 흐리게. 아이콘·대문자 없이
-                e.child(name.text_xs().font_semibold().text_color(pal.dim).child(node.name.clone()))
+            let color = if is_group {
+                pal.accent
+            } else if is_child {
+                pal.fg.opacity(0.86)
             } else {
-                let name = name.text_sm().font_semibold().text_color(if is_group { pal.accent } else { pal.fg.opacity(0.92) }).child(node.name.clone());
-                // 폴더 이름은 툴팁으로. 묶음만 'N개 프로젝트' 를 흐리게
-                e.child(name).when(is_group, |e| e.when_some(node.sub.clone(), |e, s| e.child(div().flex_none().text_xs().text_color(pal.dim).child(s))))
-            }
+                pal.fg
+            };
+            let name = div().min_w_0().truncate().text_sm().font_semibold().text_color(color).child(node.name.clone());
+            // 폴더 이름은 툴팁으로. 묶음만 'N개 프로젝트' 를 흐리게
+            e.child(name).when(is_group, |e| e.when_some(node.sub.clone(), |e, s| e.child(div().flex_none().text_xs().text_color(pal.dim).child(s))))
         })
         .child(div().flex_1())
         // 접혔을 때만 세션 수를 흐린 숫자로 (고정 여부는 메뉴에서 보임)
-        .when(collapsed && node.total() > 0, |e| e.child(div().text_xs().text_color(pal.dim.opacity(0.8)).child(node.total().to_string())))
+        // 최상위 폴더 표시는 숫자 앞에. 왼쪽 이름 줄과 오른쪽 숫자 줄은 다른 항목과 똑같이 맞춤
+        // 펼치면 열린 폴더. 숫자 자리는 폭을 잡아 둬서 펼치고 접어도 아이콘이 움직이지 않음
+        .when(is_root, |e| e.child(Icon::new(if collapsed { IconName::Folder } else { IconName::FolderOpen }).xsmall().text_color(pal.dim.opacity(0.8))))
+        .when(is_root || (collapsed && node.total() > 0), |e| {
+            e.child(h_flex().flex_none().min_w(px(12.0)).justify_end().text_xs().text_color(pal.dim.opacity(0.8)).when(collapsed && node.total() > 0, |e| e.child(node.total().to_string())))
+        })
         .tooltip({
             let p = node.path.clone();
             move |window, cx| gpui_kit::component::tooltip::Tooltip::new(p.clone()).build(window, cx)
@@ -981,7 +985,7 @@ fn session_row(ws: &Workspace, x: &SessionInfo, path_hint: bool, indent: f32, cx
                 // 떠 있는 세션: 터미널 아이콘 (상태 점이 있으면 점이 대신)
                 .when(is_open && state_color.is_none(), |e| e.child(Icon::new(IconName::SquareTerminal).xsmall().text_color(pal.accent)))
                 .when(fav, |e| e.child(Icon::new(IconName::Star).xsmall().text_color(pal.star)))
-                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(pal.fg.opacity(0.78)).child(title))
+                .child(div().flex_1().min_w_0().truncate().text_sm().text_color(pal.fg.opacity(0.84)).child(title))
                 .child(div().flex_none().text_xs().text_color(pal.dim.opacity(0.7)).child(when)),
         )
         .when(has_meta, |e| e.child(meta))
