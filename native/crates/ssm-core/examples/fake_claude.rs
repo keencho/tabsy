@@ -7,7 +7,7 @@
 //!   바꿔 끼우다 실패한 것처럼 자기 claude.exe 를 `.old.*` 로 치워 claude.exe 를 없앰 (실제 사고 재현)
 //! - `auth status`: 로그인 안 됨
 //! - 그 밖(세션): 시작을 기록하고, `TABSY_FAKE_HOOK_MS` 뒤 Tabsy 에 SessionStart 를 보냄.
-//!   입력 줄을 그대로 찍고, `exit` 를 받으면 끝
+//!   입력 줄을 그대로 찍고, `title 글자` 는 터미널 제목을 바꾸고, `exit` 를 받으면 끝
 use std::io::{BufRead, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -91,6 +91,11 @@ fn session(args: &[String]) {
     for line in stdin.lock().lines().map_while(Result::ok) {
         let line = line.trim().to_string();
         println!("echo: {line}");
+        // `title 글자`: 진짜 claude 처럼 터미널 제목을 바꿈
+        if let Some(t) = line.strip_prefix("title ") {
+            print!("\x1b]0;{t}\x07");
+            let _ = std::io::stdout().flush();
+        }
         if line == "exit" {
             log("exit", serde_json::json!({ "sid": sid }));
             return;

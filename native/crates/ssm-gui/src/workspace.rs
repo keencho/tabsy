@@ -743,6 +743,14 @@ impl Workspace {
 
     /// 세션 목록이 바뀌면 탭 제목을 세션 이름·자동 제목에 맞춤 (옛 앱 v1.2.4·1.2.5)
     fn sync_titles(&mut self, cx: &mut Context<Self>) {
+        // 프로그램 제목을 안 쓰면(설정을 끄면) 이미 바뀐 제목도 원래 제목으로
+        if !self.shared.read(cx).prefs.osc_titles {
+            for p in self.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+                if p.title != p.base_title {
+                    p.title = p.base_title.clone();
+                }
+            }
+        }
         let rev = self.shared.read(cx).data_rev;
         if rev == self.title_rev {
             return;

@@ -214,6 +214,15 @@ pub fn run(ws: &WeakEntity<Workspace>, line: &str, window: &mut Window, cx: &mut
             });
             return format!("theme {}", shared.read(cx).theme.id);
         }
+        // 프로그램이 정한 제목 쓰기 설정: osc-titles on|off
+        "osc-titles" => {
+            let Some(w) = ws.upgrade() else { return "없음".into() };
+            let shared = w.read(cx).shared.clone();
+            shared.update(cx, |s, cx| {
+                s.prefs.osc_titles = rest.trim() == "on";
+                cx.notify();
+            });
+        }
         // 새 claude 세션 (폴더 경로)
         "new" => {
             let Some(w) = ws.upgrade() else { return "없음".into() };

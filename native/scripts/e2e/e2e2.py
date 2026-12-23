@@ -218,6 +218,35 @@ def u8_user_opens_many_quickly_while_restoring():
         app.quit()
 
 
+@scenario
+def u9_osc_titles_off_restores_titles():
+    """프로그램 제목 설정을 끄면 이미 바뀐 탭 제목이 바로 원래대로 (모든 탭·분할 pane)"""
+    h = make_home("u9", S[:3])
+    write_layout(h, [{"is_main": True, "bounds": None, "maximized": False, "active_tab": 0, "tabs": [tab(h, [S[0]]), tab(h, [S[1], S[2]])]}])
+    app = App(h, port())
+    titles = lambda st: [p["title"] for t in st["windows"][0]["tabs"] for p in t["panes"]]
+    spots = [(0, 0), (1, 0), (1, 1)]
+    want = [f"◐ work{i}" for i in range(3)]
+    try:
+        app.wait_all_started()
+        time.sleep(2)
+        base = titles(app.state())
+        check(not any("◐" in t for t in base), f"처음 제목 {base}")
+        for _ in range(2):
+            check(app.cmd("osc-titles on") == "ok", "켜기")
+            for i, (ti, pi) in enumerate(spots):
+                app.cmd(f"pane-type {ti} {pi} title {want[i]}\\r")
+            app.wait(lambda st: titles(st) == want, "프로그램 제목으로 바뀜", 15)
+            check(app.cmd("osc-titles off") == "ok", "끄기")
+            app.wait(lambda st: titles(st) == base, "원래 제목으로 돌아옴", 5)
+        # 꺼져 있으면 새로 온 제목도 안 받음
+        app.cmd("pane-type 0 0 title ◐ late\\r")
+        time.sleep(2)
+        check(titles(app.state()) == base, f"꺼진 뒤 제목 {titles(app.state())}")
+    finally:
+        app.quit()
+
+
 print()
 ok = sum(1 for r in results if r[1] == "통과")
 for name, res, secs, err in results:
