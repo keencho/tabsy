@@ -114,8 +114,6 @@ fn main() {
             let s = shared.read(cx);
             let (theme, ui, mono, size) = (s.theme, s.prefs.ui_font.clone(), s.prefs.term_font.clone(), s.prefs.ui_size);
             theme::apply(theme, &ui, &mono, size, cx);
-            // Claude Code 테마도 앱 테마(라이트·다크)에 맞춤
-            shared.read(cx).sync_claude_theme();
         }
 
         let mut opts = window_options(true, cx);
@@ -155,9 +153,6 @@ fn main() {
 fn dev_args(ws: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
     for a in std::env::args() {
         if let Some(cmd) = a.strip_prefix("--dev-shell=") {
-            if cmd.starts_with("claude") {
-                ws.read(cx).shared.read(cx).sync_claude_theme();
-            }
             let spec = LaunchSpec { program: "cmd.exe".into(), args: vec!["/k".into(), cmd.into()], cwd: None, env: vec![], env_remove: ssm_core::inherited_env_to_remove(), account: None, session_id: None };
             ws.update(cx, |w, cx| w.open_tab(spec, "cmd".into(), window, cx));
         }

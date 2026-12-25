@@ -304,7 +304,7 @@ impl Workspace {
     /// 차례를 기다리는 pane (프로세스 없이 안내만). 실행 줄 맨 뒤에 넣음
     fn waiting_pane(&mut self, mut spec: LaunchSpec, title: String, window: &mut Window, cx: &mut Context<Self>) -> Pane {
         let id = uuid::Uuid::new_v4().to_string();
-        self.shared.read(cx).prepare_spawn(&mut spec);
+        self.shared.update(cx, |s, _| s.prepare_spawn(&mut spec));
         let look = self.shared.read(cx).look();
         let view = cx.new(|cx| TerminalView::idle(WAIT_TEXT, look, cx));
         self.shared.update(cx, |s, cx| {
@@ -398,7 +398,7 @@ impl Workspace {
             return Ok(self.waiting_pane(spec, title, window, cx));
         }
         let id = uuid::Uuid::new_v4().to_string();
-        self.shared.read(cx).prepare_spawn(&mut spec);
+        self.shared.update(cx, |s, _| s.prepare_spawn(&mut spec));
         let look = self.shared.read(cx).look();
         let opts = self.spawn_options(&id, &spec, cx);
         let view = cx.new(|cx| TerminalView::new(&opts, look, window, cx));

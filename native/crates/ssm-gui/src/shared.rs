@@ -299,7 +299,7 @@ pub struct Shared {
     status_seq: u64,
     /// pane id → hook 이 알려 준 지금 세션 id (/clear·갈래치기로 바뀔 수 있음)
     pub pane_sid: HashMap<String, String>,
-    /// claude 에 붙이는 hooks 설정 파일
+    /// claude 에 `--settings` 로 붙이는 파일 (hooks + 테마)
     hooks_file: Option<std::path::PathBuf>,
     /// 열린 창들 (탭을 다른 창에 놓을 때 찾음)
     pub windows: Vec<(AnyWindowHandle, WeakEntity<crate::workspace::Workspace>)>,
@@ -381,11 +381,12 @@ impl Shared {
             pane_status: HashMap::new(),
             status_seq: 0,
             pane_sid: HashMap::new(),
-            hooks_file: paths.app_dir().ok().and_then(|d| crate::hook::write_settings(&d)),
+            hooks_file: None,
             windows: vec![],
             _poll: poll,
             paths,
         };
+        s.sync_claude_theme();
         s.reload();
         s
     }
@@ -599,11 +600,12 @@ impl Shared {
 
     /// 띄우기 직전: 같은 --session-id 가 이미 열려 있으면 claude 가 거부하므로
     /// 대화 파일이 있으면 --resume 으로, 없으면 새 id 로 (옛 앱 pty_spawn 규칙)
-    pub fn prepare_spawn(&self, spec: &mut LaunchSpec) {
+    pub fn prepare_spawn(&mut self, spec: &mut LaunchSpec) {
         if !spec.is_claude() {
             return;
         }
-        // hooks 설정 붙이기 (상태 표시용, 사용자 설정에 더해짐)
+        // hooks(상태 표시용)·테마 설정 붙이기 (사용자 설정에 더해짐). 색 설정을 방금 바꿨을 수 있어 띄우기 직전에 맞춤
+        self.sync_claude_theme();
         if let Some(f) = &self.hooks_file {
             if !spec.args.iter().any(|a| a == "--settings") {
                 spec.args.push("--settings".into());
@@ -673,9 +675,6 @@ impl Shared {
     /// 복원 기록 한 줄 → 다시 띄울 실행 정보와 제목
     pub fn spec_from_entry(&self, e: &ssm_core::OpenSessionEntry) -> (LaunchSpec, String) {
         let account = if e.account_name.is_empty() { ssm_core::DEFAULT_ACCOUNT_NAME.to_string() } else { e.account_name.clone() };
-        if let Some(acc) = self.account(&account) {
-            self.paths.ensure_claude_theme(acc, self.claude_theme());
-        }
         let (program, mut args) = self.exe.command_prefix();
         args.extend(e.args.iter().cloned());
         args.push("--resume".into());
@@ -958,8 +957,6 @@ impl Shared {
     /// claude 실행 정보 (옛 open_session 의 인자·계정 규칙)
     pub fn claude_spec(&self, sid: Option<&str>, path: &str, model: Option<&str>, account: Option<&str>) -> LaunchSpec {
         let acc = self.paths.resolve_launch_account(sid, account);
-        // Claude Code 테마를 앱 테마(라이트·다크)에 맞춤
-        self.paths.ensure_claude_theme(&acc, self.claude_theme());
         let mut cmd = self.paths.build_claude_command(&self.exe, sid, model, false, &acc);
         apply_permission_mode(&mut cmd.args, &self.permission_mode());
         // 새 세션도 id 를 미리 정해서 바로 추적 (옛 앱 v1.2.0 --session-id)
@@ -1009,13 +1006,11 @@ impl Shared {
         }
     }
 
-    /// 모든 계정의 Claude Code 테마를 앱 테마에 맞춤 (앱 테마를 바꿀 때)
-    pub fn sync_claude_theme(&self) {
-        let want = self.claude_theme();
-        for a in &self.data.accounts {
-            self.paths.ensure_claude_theme(a, want);
+    /// claude 에 붙이는 설정 파일의 테마를 앱 테마에 맞춤 (모든 계정 공통)
+    pub fn sync_claude_theme(&mut self) {
+        if let Some(f) = self.paths.app_dir().ok().and_then(|d| crate::hook::write_settings(&d, self.claude_theme())) {
+            self.hooks_file = Some(f);
         }
-        self.paths.ensure_claude_theme(&Account::default_account(), want);
     }
 
     pub fn set_theme(&mut self, id: &str, cx: &mut App) {

@@ -38,8 +38,10 @@ pub fn run(event: &str) {
     }
 }
 
-/// claude 에 `--settings` 로 붙일 hooks 설정 파일 내용
-pub fn settings_json(exe: &Path) -> String {
+/// claude 에 `--settings` 로 붙일 설정 파일 내용 (hooks + 테마).
+/// 테마를 여기 넣는 이유: Claude Code 는 `~/.claude/settings.json` 의 테마를 `~/.claude.json` 보다 먼저 쓰고,
+/// `--settings` 는 그보다도 먼저라 사용자 파일을 안 고쳐도 된다
+pub fn settings_json(exe: &Path, theme: &str) -> String {
     // bash·cmd 둘 다에서 되게 슬래시 경로 + 따옴표
     let exe = exe.to_string_lossy().replace('\\', "/");
     let mut hooks = serde_json::Map::new();
@@ -50,14 +52,17 @@ pub fn settings_json(exe: &Path) -> String {
         }
         hooks.insert(ev.to_string(), serde_json::json!([{ "hooks": [h] }]));
     }
-    serde_json::to_string_pretty(&serde_json::json!({ "hooks": hooks })).unwrap_or_default()
+    serde_json::to_string_pretty(&serde_json::json!({ "theme": theme, "hooks": hooks })).unwrap_or_default()
 }
 
-/// 설정 파일을 앱 폴더에 씀 (exe 경로가 바뀌어도 매번 새로 씀)
-pub fn write_settings(app_dir: &Path) -> Option<PathBuf> {
+/// 설정 파일을 앱 폴더에 씀 (exe 경로·테마가 바뀌었을 때만. 떠 있는 claude 가 읽는 중일 수 있어서 같으면 안 건드림)
+pub fn write_settings(app_dir: &Path, theme: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let path = app_dir.join(ssm_core::profile_file_name("tabsy-hooks.json"));
-    std::fs::write(&path, settings_json(&exe)).ok()?;
+    let text = settings_json(&exe, theme);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(&path, text).ok()?;
+    }
     Some(path)
 }
 
@@ -81,8 +86,9 @@ mod tests {
 
     #[test]
     fn settings_has_all_events_and_quoted_exe() {
-        let j = settings_json(Path::new(r"C:\Program Files\Tabsy\tabsy.exe"));
+        let j = settings_json(Path::new(r"C:\Program Files\Tabsy\tabsy.exe"), "dark");
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(v["theme"], "dark");
         for ev in EVENTS {
             let cmd = v["hooks"][ev][0]["hooks"][0]["command"].as_str().unwrap();
             assert_eq!(cmd, format!("\"C:/Program Files/Tabsy/tabsy.exe\" --hook={ev}"));

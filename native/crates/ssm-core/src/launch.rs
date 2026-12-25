@@ -210,43 +210,6 @@ impl Paths {
     }
 }
 
-impl Paths {
-    /// 계정의 Claude Code 전역 설정 파일 (`CLAUDE_CONFIG_DIR/.claude.json`, 기본 계정은 `~/.claude.json`).
-    pub fn claude_global_config(&self, account: &Account) -> PathBuf {
-        match self.account_config_dir(account) {
-            Some(dir) => dir.join(".claude.json"),
-            None => self.home.join(".claude.json"),
-        }
-    }
-
-    /// Claude Code 테마를 `want` 로 맞춘다 (앱 테마가 라이트면 light-ansi, 다크면 dark-ansi).
-    /// 테마는 settings 가 아니라 이 파일에만 있어서 실행 직전·앱 테마를 바꿀 때 고친다.
-    /// (`auto` 는 Windows 에서 터미널 배경을 제대로 못 읽어 라이트에서도 다크로 그려져서 쓰지 않음)
-    /// 파일이 없거나 이미 같으면 아무것도 안 함. 그 줄만 바꿔서 나머지 내용·순서는 그대로. 바꿨으면 Some(이전 테마).
-    pub fn ensure_claude_theme(&self, account: &Account, want: &str) -> Option<String> {
-        let path = self.claude_global_config(account);
-        let text = fs::read_to_string(&path).ok()?;
-        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-        let old = v.get("theme").and_then(|t| t.as_str()).unwrap_or("").to_string();
-        if old == want {
-            return None;
-        }
-        let needle = format!("\"theme\": {}", serde_json::to_string(&old).ok()?);
-        let new_text = if !old.is_empty() && text.matches(&needle).count() == 1 {
-            text.replacen(&needle, &format!("\"theme\": {}", serde_json::to_string(want).ok()?), 1)
-        } else {
-            let mut v = v;
-            v["theme"] = serde_json::Value::String(want.into());
-            serde_json::to_string_pretty(&v).ok()?
-        };
-        // 다른 프로그램이 읽는 중에 반쯤 쓴 파일을 보지 않게: 옆에 쓰고 바꿔치기
-        let tmp = path.with_extension("json.tabsy-tmp");
-        fs::write(&tmp, new_text).ok()?;
-        fs::rename(&tmp, &path).ok()?;
-        Some(old)
-    }
-}
-
 /// 파일/폴더를 OS 기본 프로그램(탐색기 등)으로 연다.
 pub fn open_path_in_os(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
@@ -279,25 +242,6 @@ pub fn open_path_in_os(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::paths::test_util::TempHome;
-
-    #[test]
-    fn ensure_claude_theme_changes_only_theme_line() {
-        let t = TempHome::new();
-        let paths = Paths::new(&t.dir);
-        let acc = Account::default_account();
-        let file = t.dir.join(".claude.json");
-        let before = "{\n  \"numStartups\": 3,\n  \"theme\": \"dark-ansi\",\n  \"zeta\": {\"theme\": \"x\"}\n}";
-        fs::write(&file, before).unwrap();
-        assert_eq!(paths.ensure_claude_theme(&acc, "light-ansi").as_deref(), Some("dark-ansi"));
-        let after = fs::read_to_string(&file).unwrap();
-        assert_eq!(after, before.replace("\"theme\": \"dark-ansi\"", "\"theme\": \"light-ansi\""));
-        // 두 번째는 그대로
-        assert_eq!(paths.ensure_claude_theme(&acc, "light-ansi"), None);
-        // 파일 없으면 아무것도 안 함
-        fs::remove_file(&file).unwrap();
-        assert_eq!(paths.ensure_claude_theme(&acc, "dark-ansi"), None);
-        assert!(!file.exists());
-    }
 
     #[test]
     fn find_claude_prefers_pathext_order() {
