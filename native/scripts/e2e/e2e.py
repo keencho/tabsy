@@ -12,6 +12,7 @@
 """
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -482,6 +483,78 @@ def t9_restore_off_and_close_secondary_window():
         check(nm(layout_sids(read_layout(h))) == [[["s2"]]], f"보조 창 세션이 남음: {nm(layout_sids(read_layout(h)))}")
     finally:
         app.quit()
+
+@scenario
+def t10_click_reaches_fullscreen_app():
+    """클릭: 전체 화면 앱에만 누름·뗌으로 전달 / 끌기·더블클릭은 글자 선택 / 다른 pane 을 누른 첫 클릭은 포커스만 / 브로드캐스트로 안 퍼짐"""
+    h = make_home("t10", [])
+    js = h / "mouse.js"
+    # 받은 입력을 그대로 기록. q 를 받으면 전체 화면·마우스 모드를 끔
+    js.write_text("""const fs=require('fs'),f=process.argv[2]+process.pid+'.log';process.stdin.setRawMode(true);
+process.stdout.write('\\x1b[?1049h\\x1b[?1000h\\x1b[?1006h\\x1b[2J\\x1b[H'+Array(12).fill('hello world sample text').join('\\r\\n'));
+process.stdin.on('data',d=>{fs.appendFileSync(f,d);if(d.toString()==='q')process.stdout.write('\\x1b[?1006l\\x1b[?1000l\\x1b[?1049l')});fs.writeFileSync(f,'');""", encoding="utf-8")
+    logs = []  # pane 순서대로 (나누면 같은 명령이 새 pane 에서 한 번 더 돈다)
+
+    def new_log(_):
+        logs.extend(p for p in h.glob("in-*.log") if p not in logs)
+        return True
+    app = App(h, port())
+    try:
+        app.wait(lambda st: st["bin"] == "Ready", "준비")
+        app.cmd(f"shell node {js} {h}\\in-")
+        app.wait(lambda st: new_log(st) and len(logs) == 1, "첫 앱")
+        read = lambda i=0: logs[i].read_bytes()
+        time.sleep(1)
+
+        # 화면 오른쪽 아래쪽 = 글자 위가 아닌 터미널 안
+        app.cmd("click 700 300")
+        time.sleep(0.5)
+        got = read()
+        m = re.fullmatch(rb"\x1b\[<0;(\d+);(\d+)M\x1b\[<0;(\d+);(\d+)m", got)
+        check(m and m[1] == m[3] and m[2] == m[4], f"클릭 한 번 = 누름+뗌: {got}")
+        col, row = int(m[1]), int(m[2])
+        app.cmd("click 700 400")
+        time.sleep(0.5)
+        m2 = re.search(rb"<0;(\d+);(\d+)m$", read())
+        check(int(m2[1]) == col and int(m2[2]) > row, f"누른 자리를 따라감: {read()}")
+
+        n = len(read())
+        for c in ("down 400 300", "drag-move 500 300", "drag-move 600 300", "up 600 300"):
+            app.cmd(c)
+        time.sleep(0.5)
+        check(len(read()) == n, f"끌기는 앱에 안 보냄: {read()[n:]}")
+        for c in ("down 400 300 2", "up 400 300 2"):
+            app.cmd(c)
+        time.sleep(0.5)
+        check(len(read()) == n, f"더블클릭은 앱에 안 보냄: {read()[n:]}")
+
+        # 둘로 나누고 오른쪽에서도 같은 앱
+        app.cmd("split 0")
+        app.wait(lambda st: new_log(st) and len(logs) == 2, "둘째 앱")
+        time.sleep(1)
+        app.cmd("focus-pane 0 1")
+        n0, n1 = len(read(0)), len(read(1))
+        app.cmd("click 400 300")
+        time.sleep(0.5)
+        check(app.state()["windows"][0]["tabs"][0]["focused"] == 0, "첫 클릭으로 포커스 이동")
+        check((len(read(0)), len(read(1))) == (n0, n1), f"포커스만 옮기는 클릭은 안 보냄: {read(0)[n0:]} {read(1)[n1:]}")
+        app.cmd("broadcast 0")
+        app.cmd("click 400 300")
+        time.sleep(0.5)
+        check(len(read(0)) > n0, "두 번째 클릭은 전달")
+        check(len(read(1)) == n1, f"브로드캐스트로 안 퍼짐: {read(1)[n1:]}")
+        app.cmd("broadcast 0")
+
+        # 전체 화면을 끈 앱(보통 셸 화면)에는 안 보냄
+        app.cmd("pane-type 0 0 q")
+        time.sleep(0.7)
+        n0 = len(read(0))
+        app.cmd("click 400 300")
+        time.sleep(0.5)
+        check(len(read(0)) == n0, f"전체 화면이 아니면 안 보냄: {read(0)[n0:]}")
+    finally:
+        app.quit()
+
 
 
 print()

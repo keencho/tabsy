@@ -89,6 +89,8 @@ pub struct TerminalView {
     metrics: Metrics,
     selecting: Option<Point<Pixels>>,
     moved: bool,
+    /// 누른 채 끌지 않고 떼면 전체 화면 앱(Claude Code 등)에 클릭으로 보낼 칸
+    click: Option<(usize, usize)>,
     hover_link: Option<(usize, usize, usize, String)>,
     scroll_acc: f32,
     blink_epoch: Instant,
@@ -188,6 +190,7 @@ impl TerminalView {
             metrics: Metrics::default(),
             selecting: None,
             moved: false,
+            click: None,
             hover_link: None,
             scroll_acc: 0.0,
             blink_epoch: Instant::now(),
@@ -451,6 +454,9 @@ impl TerminalView {
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.click = None;
+        // 다른 pane 에 있다가 누른 첫 클릭은 포커스만 옮긴다 (앱 화면의 버튼이 같이 눌리지 않게)
+        let was_focused = self.focus.is_focused(window);
         window.focus(&self.focus, cx);
         cx.emit(TermEvent::Focused);
         // 스크롤바: 손잡이를 잡거나, 막대를 누르면 그 자리로
@@ -466,9 +472,12 @@ impl TerminalView {
                 return;
             }
         }
-        let _modes = self.term.modes();
+        let modes = self.term.modes();
         let (col, row, right) = self.cell_at(ev.position);
-        // 마우스 이벤트는 전체 화면 앱(alt screen)에만 넘김. 평소엔 드래그 = 글자 선택 (Shift 로 항상 선택)
+        // 클릭은 전체 화면 앱(alt screen)에만 넘김. 끌기·더블클릭은 늘 글자 선택이라 뗄 때 정한다 (Shift 를 누르면 안 넘김)
+        if was_focused && ev.click_count == 1 && !ev.modifiers.shift && modes.mouse_report && modes.alt_screen {
+            self.click = Some((col, row));
+        }
         let kind = match ev.click_count {
             2 => SelectKind::Word,
             n if n >= 3 => SelectKind::Line,
@@ -542,20 +551,19 @@ impl TerminalView {
                 cx.emit(TermEvent::Copied(t));
             }
         }
+        let click = self.click.take();
         if self.selecting.take().is_some() && !self.moved {
             if let Some((_, _, _, url)) = &self.hover_link {
                 ssm_term::open_url(url);
+            } else if let Some((col, row)) = click {
+                let modes = self.term.modes();
+                if modes.mouse_report && modes.alt_screen {
+                    let mut b = mouse_report(0, col, row, true, modes.sgr_mouse);
+                    b.extend(mouse_report(0, col, row, false, modes.sgr_mouse));
+                    // 누른 자리는 pane 마다 다르므로 브로드캐스트로 퍼뜨리지 않는다
+                    self.term.write(&b);
+                }
             }
-        }
-    }
-
-    fn mouse_report(&self, b: u8, col: usize, row: usize, press: bool, sgr: bool) -> Vec<u8> {
-        if sgr {
-            format!("\x1b[<{b};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' }).into_bytes()
-        } else {
-            let b = if press { b } else { 3 };
-            let enc = |v: usize| (33 + v).min(255) as u8;
-            vec![0x1b, b'[', b'M', 32 + b, enc(col), enc(row)]
         }
     }
 
@@ -579,7 +587,7 @@ impl TerminalView {
             let (col, row, _) = self.cell_at(ev.position);
             let mut b = Vec::new();
             for _ in 0..n.unsigned_abs() {
-                b.extend(self.mouse_report(if n > 0 { 64 } else { 65 }, col, row, true, modes.sgr_mouse));
+                b.extend(mouse_report(if n > 0 { 64 } else { 65 }, col, row, true, modes.sgr_mouse));
             }
             self.send(b, cx);
         } else if modes.alt_screen && modes.alt_scroll {
@@ -1090,4 +1098,29 @@ impl EntityInputHandler for TerminalView {
 
 fn size2(w: Pixels, h: Pixels) -> Size<Pixels> {
     size(w, h)
+}
+
+/// 마우스 누름·뗌을 앱이 켠 방식(SGR 또는 옛 X10)의 글자열로
+fn mouse_report(b: u8, col: usize, row: usize, press: bool, sgr: bool) -> Vec<u8> {
+    if sgr {
+        format!("\x1b[<{b};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' }).into_bytes()
+    } else {
+        let b = if press { b } else { 3 };
+        let enc = |v: usize| (33 + v).min(255) as u8;
+        vec![0x1b, b'[', b'M', 32 + b, enc(col), enc(row)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mouse_report;
+
+    #[test]
+    fn mouse_report_press_and_release() {
+        assert_eq!(mouse_report(0, 4, 9, true, true), b"\x1b[<0;5;10M");
+        assert_eq!(mouse_report(0, 4, 9, false, true), b"\x1b[<0;5;10m");
+        assert_eq!(mouse_report(64, 0, 0, true, true), b"\x1b[<64;1;1M");
+        assert_eq!(mouse_report(0, 4, 9, true, false), [0x1b, b'[', b'M', 32, 37, 42]);
+        assert_eq!(mouse_report(0, 4, 9, false, false), [0x1b, b'[', b'M', 35, 37, 42]);
+    }
 }
